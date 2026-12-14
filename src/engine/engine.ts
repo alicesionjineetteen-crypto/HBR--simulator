@@ -301,9 +301,12 @@ export interface OdState {
   gauge: number; // % (100 = 1ゲージ, 上限300)
 }
 
-export function addOdForAttack(s: OdState, a: { type: 'normal' | 'skill'; hits: number; affinityOk: boolean }): OdState {
+export function addOdForAttack(
+  s: OdState,
+  a: { type: 'normal' | 'skill'; hits: number; affinityOk: boolean; /** 1hitあたりの増加(%)。省略時は2.5 */ perHit?: number },
+): OdState {
   if (!a.affinityOk) return s; // 相性が等倍を下回ると増えない
-  const gain = a.type === 'normal' ? OD_NORMAL_ATTACK : a.hits * OD_PER_HIT;
+  const gain = a.type === 'normal' ? OD_NORMAL_ATTACK : a.hits * (a.perHit ?? OD_PER_HIT);
   return { gauge: Math.min(300, s.gauge + gain) };
 }
 
@@ -505,4 +508,88 @@ export function defenseDebuffFrame(d: DefenseDebuffs, weakActive: boolean): { hp
     (weakActive ? topSum(d.weak ?? []) : 0) + topSum(d.weakPerm ?? []);
   const dp = (d.dpDefDown ?? []).reduce((a, b) => a + b, 0);
   return { hp, dp };
+}
+
+
+// ───────────────────────── 8. 被ダメージ (HBR計算機 AW9 / まとめ②) ─────────────────────────
+
+/**
+ * 被ダメージの倍率。防御用の能力値(単体: (体力×2+精神)/3, 全体: (体力+精神×2)/3)と敵能力値の差で決まる。
+ * 返す multiplier は「最低ダメージ(1倍)」に対する倍率で、1〜ratio(敵の最大/最低)。
+ * 能力値が敵能力値+閾値以上のときは 1ダメージ固定(fixedOne)。
+ */
+export function takenDamage(
+  stat: number,
+  enemyStat: number,
+  threshold: number,
+  ratio: number,
+): { multiplier: number; fixedOne: boolean } {
+  const T = threshold;
+  const S = enemyStat;
+  if (T + stat - S <= 0) return { multiplier: ratio, fixedOne: false }; // 敵能力値-閾値 以下 → 最大
+  if (S + T - stat <= 0) return { multiplier: 0, fixedOne: true }; // 敵能力値+閾値 以上 → 1固定
+  if (S <= stat) return { multiplier: (S + T - stat) / T, fixedOne: false };
+  return { multiplier: ((ratio - 1) / T) * (S - stat) + 1, fixedOne: false };
+}
+
+
+// ───────────────────────── 9. 装備 (まとめ④⑥ / HBR計算機 AJ49・AJ50・AJ52・BE29) ─────────────────────────
+
+/** 属性リング +0〜+4 の攻撃バフ(小数)。+0=4%, +1=5%, +2=6%, +3=8%, +4=10% */
+export const RING_BONUS = [0.04, 0.05, 0.06, 0.08, 0.1] as const;
+
+export type PiercingType = 'none' | 'attack' | 'break' | 'blast' | 'drive';
+
+/**
+ * スキル攻撃1hitあたりのOD増加(%)。2.5% × (1 + ドライブピアス + 全体パッシブ + 自己パッシブ)、小数第4位(0.01%)で切り捨て。
+ * HBR計算機の BH29 と同じ。通常攻撃(固定7.5%)には効かない。
+ */
+export function odPerHit(p: { drive?: number; allPct?: number; selfPct?: number } = {}): number {
+  const mult = 1 + (p.drive ?? 0) + (p.allPct ?? 0) / 100 + (p.selfPct ?? 0) / 100;
+  return Math.floor(0.025 * mult * 10000 + 1e-9) / 100; // %表記
+}
+
+/** 連撃バフの種類ごとの1hitあたりの配分(連撃効果値 ÷ この値 = 追加ヒット数)。まとめ①の「連撃数」の表 */
+export const COMBO_HIT_WEIGHT = { comboXL: 0.5, comboL: 0.25, comboM: 0.12, comboS: 0.06 } as const;
+
+/** 連撃の追加ヒットの配分を並べる。種類ごとに 効果値÷配分 発(端数は最後の1発) */
+export function comboHitWeights(totals: Partial<Record<keyof typeof COMBO_HIT_WEIGHT, number>>): number[] {
+  const out: number[] = [];
+  for (const [k, w] of Object.entries(COMBO_HIT_WEIGHT)) {
+    const v = totals[k as keyof typeof COMBO_HIT_WEIGHT] ?? 0;
+    for (let left = v; left > 1e-9; left -= w) out.push(Math.min(w, left));
+  }
+  return out;
+}
+
+export interface Equipment {
+  /** 属性リングの攻撃バフ(小数)。リングなしは 0 */
+  ringPct: number;
+  /** その他アクセサリ(チェーン等)の攻撃バフ(小数) */
+  otherAtk: number;
+  /** チェーン等の装備による破壊率バフ(小数)。「破壊率上昇」の1つとして破壊率バフ枠に加算される */
+  destructionBuff: number;
+  piercing: { type: PiercingType; rate: number }; // rate は % の数値(15, 12, 10 など)
+}
+
+export const NO_EQUIPMENT: Equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0, piercing: { type: 'none', rate: 0 } };
+
+/**
+ * アタック/ブレイクピアスの攻撃バフ(小数)。スキルのヒット数が少ないほど大きく、10hit以上で5%。
+ * 1hitでrate%、10hitで5% の直線(まとめ④の表と一致: 15%の9hitは6.11%)。
+ */
+export function piercingAttackBonus(ratePct: number, hits: number): number {
+  if (ratePct <= 0) return 0;
+  if (hits > 10) return 0.05;
+  return ((ratePct - 5) * (10 - hits)) / 9 / 100 + 0.05;
+}
+
+/**
+ * ブラスト/ドライブピアスの値(小数)。ヒット数が多いほど大きく、10hit以上でrate%。
+ * 1hitで5%、10hitでrate%(まとめ④の表と一致: 15%の9hitは13.89%)。ブラストは破壊率バフ枠に加算される。
+ */
+export function piercingBlastBonus(ratePct: number, hits: number): number {
+  if (ratePct <= 0) return 0;
+  if (hits > 10) return ratePct / 100;
+  return ((ratePct - 5) * (hits - 1)) / 9 / 100 + 0.05;
 }

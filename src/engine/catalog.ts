@@ -3,6 +3,8 @@
  * 値の単位: JSONは%の数値(65)、Grantは小数(0.65)。
  */
 import type { Catalog, Grant, SkillRec } from './battle.ts';
+import { baseSkillName, isSkillKind } from './abilities.ts';
+import type { AbilityEntry } from './abilities.ts';
 
 type Row = Record<string, any>;
 
@@ -42,6 +44,7 @@ export function buildCatalog(d: RawData): Catalog {
       note: r.note ?? null,
       hitWeights: (r.hitWeights ?? []).map(Number),
       user: r.user ?? null,
+      kind: r.kind ?? null,
     });
   }
 
@@ -108,10 +111,52 @@ export function buildCatalog(d: RawData): Catalog {
   // 攻撃を伴わないスキルはスキル表に無い。消費SPは付与効果から逆算する(バフ: (閾値-160)/8, デバフ: 表のSP相当)
   for (const [name, gs] of grants) {
     if (skills.has(name)) continue;
-    const sp = gs.find((g) => g.sp !== undefined)?.sp ?? Math.max(0, ...gs.filter((g) => g.threshold > 0 && g.kind === 'buff').map((g) => (g.threshold - 160) / 8));
+    const sp = gs.find((g) => g.sp !== undefined)?.sp ?? Math.max(0, ...gs.filter((g) => g.threshold > 0 && g.kind === 'buff').map((g) => Math.round((g.threshold - 160) / 8)));
     skills.set(name, {
       name, weapon: null, element: null, target: null, hits: 0, sp, spEquiv: sp, note: null, hitWeights: [], spDerived: true,
     });
   }
   return { skills, grants };
+}
+
+/** 資料の「消費SP」欄(例: "0(CT:3)" "5(使用回数:5回)" "17" "-")から消費SPと使用回数の上限を読む */
+function parseSpField(v: unknown, text: string): { sp: number; usesMax?: number } {
+  const m = /^(\d+)/.exec(String(v ?? '').normalize('NFKC'));
+  const uses = /使用回数[:：]?(\d+)回/.exec(String(v ?? '').normalize('NFKC')) ?? /最大使用回数(\d+)回/.exec(text.normalize('NFKC'));
+  return { sp: m ? Number(m[1]) : 0, usesMax: uses ? Number(uses[1]) : undefined };
+}
+
+/**
+ * 資料(S_A一覧)の効果文を、カタログのスキルに結びつける。
+ * ・同じキャラの同名スキルがあれば、本文の効果(SP上昇・ODゲージ上昇など)を付ける
+ * ・カタログに無いスキル(マスターのアクティブ、SPを配るスキルなど)は、効果だけのスキルとして追加する
+ */
+export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
+  const byKey = new Map<string, SkillRec[]>();
+  for (const r of cat.skills.values()) {
+    const k = `${r.user ?? ''}|${baseSkillName(r.name)}`;
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k)!.push(r);
+  }
+  for (const e of entries) {
+    const fx = e.parsed.effects.filter((x) => x.trigger === 'cast');
+    const isActive = isSkillKind(e.row.kind) || (e.row.kind === 'マスタースキル' && fx.length > 0);
+    if (!isActive) continue;
+    const text = e.row.text.normalize('NFKC');
+    const minSp = /SP(?:が)?0以上(?:で|であれば)?(?:のみ)?使用可能/.test(text) ? 0 : (() => { const m = /SPが(\d+)以上のときのみ使用可能/.exec(text); return m ? Number(m[1]) : undefined; })();
+    const { sp, usesMax } = parseSpField(e.row.sp, text);
+    const hits = byKey.get(`${e.row.character}|${baseSkillName(e.row.name)}`) ?? [];
+    if (hits.length) {
+      for (const r of hits) {
+        if (fx.length) r.effects = fx;
+        if (minSp !== undefined) r.minSp = minSp;
+        if (usesMax !== undefined) r.usesMax = usesMax;
+      }
+    } else if (fx.length) {
+      cat.skills.set(e.row.name, {
+        name: e.row.name, weapon: null, element: null, target: null, hits: 0, sp, spEquiv: sp, note: text.slice(0, 60),
+        hitWeights: [], user: e.row.character, kind: null, effects: fx, minSp, usesMax,
+      });
+    }
+  }
 }

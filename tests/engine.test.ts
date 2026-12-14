@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  threshold, skillEffectValue, attackRangeFromSp, applyDamageCap, skillBaseDamage, buildHits, simulateHits, affinityMultiplier, defenseDebuffFrame, topSum, orbBonus, effectiveEnemyStat, calcSkillDamage,
+  threshold, skillEffectValue, attackRangeFromSp, applyDamageCap, skillBaseDamage, buildHits, simulateHits, affinityMultiplier, defenseDebuffFrame, topSum, takenDamage, piercingAttackBonus, piercingBlastBonus, RING_BONUS, odPerHit, comboHitWeights, orbBonus, effectiveEnemyStat, calcSkillDamage,
   EffectPool, addOdForAttack, activateOd, critChance, skillDestructionRate, statValue,
 } from '../src/engine/engine.ts';
 
@@ -151,5 +151,48 @@ near(topSum([0.1, 0.4, 0.3]), 0.7);
 // ── データ表の閾値を直接使う(ホーリーエンハンス: 閾値208, 65〜80%, 知性450)──
 near(skillEffectValue({ kind: 'buff', range: { min: 65, max: 80 }, sp: 6, threshold: 208, stat: 450 }), 80 + 80 * (450 - 208) * 0.0002);
 near(skillEffectValue({ kind: 'buff', range: { min: 65, max: 80 }, sp: 6, threshold: 208, stat: 104 }), 72.5);
+
+// ── 被ダメージ(AW9の式) ──
+{
+  const S = 700, T = 1000, R = 10;
+  near(takenDamage(S, S, T, R).multiplier, 1); // 同値 → 1倍
+  near(takenDamage(S - T, S, T, R).multiplier, R); // 敵-閾値 → 最大
+  near(takenDamage(S - 2 * T, S, T, R).multiplier, R);
+  near(takenDamage(S - T / 2, S, T, R).multiplier, 1 + (R - 1) / 2); // 中間は線形
+  near(takenDamage(S + T / 2, S, T, R).multiplier, 0.5); // 上回ると1倍から減る
+  assert.equal(takenDamage(S + T, S, T, R).fixedOne, true); // 敵+閾値 → 1固定
+  assert.equal(takenDamage(S + T - 1, S, T, R).fixedOne, false);
+}
+
+// ── ピアス(まとめ④の表) ──
+{
+  const p2 = (x: number) => Math.round(x * 10000) / 100; // 小数 → % (小数第2位)
+  // アタック/ブレイク: 1hitで最大、10hit以上で5%
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingAttackBonus(r, 9))), [6.11, 5.78, 5.56]);
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingAttackBonus(r, 5))), [10.56, 8.89, 7.78]);
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingAttackBonus(r, 1))), [15, 12, 10]);
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingAttackBonus(r, 10))), [5, 5, 5]);
+  assert.equal(piercingAttackBonus(15, 13), 0.05);
+  // ブラスト/ドライブ: 1hitで5%、10hit以上でrate%
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingBlastBonus(r, 9))), [13.89, 11.22, 9.44]);
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingBlastBonus(r, 5))), [9.44, 8.11, 7.22]);
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingBlastBonus(r, 1))), [5, 5, 5]);
+  assert.deepEqual([15, 12, 10].map((r) => p2(piercingBlastBonus(r, 10))), [15, 12, 10]);
+  assert.equal(piercingAttackBonus(0, 5), 0);
+  assert.deepEqual([...RING_BONUS], [0.04, 0.05, 0.06, 0.08, 0.1]);
+}
+
+// ── OD増加(1hit)と連撃のヒット数 ──
+{
+  near(odPerHit(), 2.5);
+  near(odPerHit({ drive: 0.15 }), 2.87); // 2.875 → 小数第4位(0.01%)で切り捨て
+  near(odPerHit({ allPct: 20 }), 3);
+  near(odPerHit({ selfPct: 5, allPct: 20 }), 3.12); // 3.125 → 3.12
+  // 連撃150%: 特大(50%/hit)=3hit、大(25%/hit)=6hit。HBR計算機の「OD増加量 32.5%」(13hit)と一致
+  assert.equal(comboHitWeights({ comboXL: 1.5 }).length, 3);
+  assert.equal(comboHitWeights({ comboL: 1.5 }).length, 6);
+  assert.equal(comboHitWeights({ comboS: 0.6, comboM: 0.24 }).length, 10 + 2);
+  near(comboHitWeights({ comboXL: 1.5, comboL: 0.5 }).reduce((a, b) => a + b, 0), 2);
+}
 
 console.log('all tests passed');

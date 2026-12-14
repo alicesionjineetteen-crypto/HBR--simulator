@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { loadCatalog } from './helpers.ts';
 import {
-  createBattle, createEnemy, createMember, useSkill, startTurn, activateOd, endOdAction, endTurn, normalAttack,
+  createBattle, createEnemy, createMember, useSkill, startTurn, activateOd, endOdAction, endTurn, normalAttack, swapMembers, enemyAttack, cloneState,
 } from '../src/engine/battle.ts';
 import type { BattleState, Catalog } from '../src/engine/battle.ts';
 
@@ -34,7 +34,7 @@ function csvCase(dp = 55_000_000): BattleState {
   kanon.pool.add({ id: 'b', icon: 'elemAtk', value: 3.3127, turns: T });
   kanon.pool.add({ id: 'c', icon: 'elemField', value: 0.8, turns: T });
   kanon.pool.add({ id: 'd', icon: 'shingan', value: 1.3271, turns: T });
-  kanon.pool.add({ id: 'e', icon: 'combo', value: 1.5, turns: T });
+  kanon.pool.add({ id: 'e', icon: 'comboXL', value: 1.5, turns: T }); // 追加3hit
   const enemy = createEnemy({
     name: '検証敵', stat: 1000, dp, hp: 1e9, dr: 6, destructionCap: 15, affinity: { 斬: 1, 氷: 1 },
   });
@@ -62,14 +62,18 @@ function csvCase(dp = 55_000_000): BattleState {
   const base = csvCase();
   base.od = { gauge: 0, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' };
   const a = useSkill(base, { casterId: 'kanon', skill: SKILL, skillLevel: 10, orbEnhance: 5 }, cat);
-  assert.equal(a.state.sp, 20 - 13); // 消費SP13
-  near(a.result.odGain, 25); // 10hit × 2.5%
-  near(a.state.od.gauge, 25);
-  assert.equal(base.sp, 20); // 元の状態は変わらない
-  assert.throws(() => useSkill({ ...a.state, sp: 3 }, { casterId: 'kanon', skill: SKILL }, cat), /SP不足/);
+  assert.equal(a.state.members[0].sp, 20 - 13); // 消費SP13(キャラごとのSPから引かれる)
+  near(a.result.odGain, 32.5); // (10hit + 連撃3hit) × 2.5%
+  near(a.state.od.gauge, 32.5);
+  assert.equal(base.members[0].sp, 20); // 元の状態は変わらない
+  const lowSp = cloneState(a.state); lowSp.members[0].sp = 3;
+  assert.throws(() => useSkill(lowSp, { casterId: 'kanon', skill: SKILL }, cat), /SP不足/);
+  const rich = cloneState(a.state); rich.members[0].sp = 50;
+  assert.throws(() => useSkill(rich, { casterId: 'kanon', skill: SKILL }, cat), /行動済み/); // 同じターンに2回は不可
+  assert.equal(endTurn(a.state).members[0].acted, false); // ターンが変わると行動できる
   assert.throws(() => activateOd(a.state, true), /ゲージ不足/);
-  assert.equal(startTurn(a.state).sp, 7 + 2);
-  assert.equal(normalAttack(a.state).od.gauge, 25 + 7.5);
+  assert.equal(startTurn(a.state).members[0].sp, 7 + 2);
+  assert.equal(normalAttack(a.state).od.gauge, 32.5 + 7.5);
 }
 
 // ── OD発動: SP獲得、ターン進行の停止、バフの持続 ──
@@ -77,15 +81,17 @@ function csvCase(dp = 55_000_000): BattleState {
   let s = csvCase();
   s.od = { gauge: 250, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' };
   s.members[0].pool.add({ id: 'short', icon: 'charge', value: 0.3, turns: 1 });
-  s = activateOd(s, true); // OD2: 追加行動2, SP+12。余剰50%は残る
+  s.members[0].sp = 5;
+  s = activateOd(s, true); // OD2: 追加行動2, SP+12(全員)。余剰50%は残る
   assert.equal(s.od.level, 2);
   near(s.od.gauge, 50);
-  assert.equal(s.sp, 32);
+  assert.equal(s.members[0].sp, 17); // ODのSPは全員に入る
+  assert.equal(s.members[0].spCap, 20);
   assert.equal(s.od.actionsLeft, 2);
   s = endTurn(s); // OD中はターンが進まず、バフも減らない
   assert.equal(s.turn, 1);
   assert.equal(s.members[0].pool.total('charge'), 0.3);
-  assert.equal(startTurn(s).sp, 32); // OD中はSP回復しない
+  assert.equal(startTurn(s).members[0].sp, 17); // OD中はSP回復しない
   s = endOdAction(s);
   assert.equal(s.od.active, true);
   s = endOdAction(s);
@@ -108,13 +114,16 @@ function csvCase(dp = 55_000_000): BattleState {
   assert.throws(() => activateOd({ ...s0, od: { ...s0.od, gauge: 240 } }, true, 3), /ゲージ不足/);
   // OD中もゲージが溜まる
   const gained = useSkill(lv1, { casterId: 'kanon', skill: SKILL, skillLevel: 10, orbEnhance: 5 }, cat);
-  near(gained.result.odGain, 25);
-  near(gained.state.od.gauge, 225);
+  near(gained.result.odGain, 32.5);
+  near(gained.state.od.gauge, 232.5);
   // アビリティによるSP回復量の上乗せ
   const m = csvCase();
   m.od = { gauge: 0, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' };
+  m.members[0].sp = 10;
   m.members[0].spRegenBonus = 1;
-  assert.equal(startTurn(m).sp, 20 + 2 + 1);
+  assert.equal(startTurn(m).members[0].sp, 10 + 2 + 1);
+  m.members[0].sp = 19;
+  assert.equal(startTurn(m).members[0].sp, 20); // 上限(20)まで
 }
 
 // ── DPブレイク: DPが減り、超過分がHPに入り、破壊率が上がる ──
@@ -139,11 +148,120 @@ function csvCase(dp = 55_000_000): BattleState {
   const s0 = createBattle({ members: [m], enemy: createEnemy({ name: 'e', stat: 400, dp: 1e6, hp: 1e6 }), sp: 20 });
   const rec = full.skills.get('ホーリーエンハンス')!;
   const { state, result } = useSkill(s0, { casterId: 'tsukasa', skill: 'ホーリーエンハンス', skillLevel: 1, orbEnhance: 0 }, full);
-  assert.equal(state.sp, 20 - rec.sp);
+  assert.equal(state.members[0].sp, 20 - rec.sp);
   const v = state.members[0].pool.total('elemAtk');
   // 知性450 は閾値208を超過: 最大値 + 超過ボーナス(0.0002)
   near(v, 0.8 + 0.8 * (450 - 208) * 0.0002, 1e-9);
   assert.equal(result.grants.some((x) => x.icon === 'elemAtk'), true);
+}
+
+// ── 前衛・後衛と行動 ──
+{
+  const mk = (id: string) => createMember({ id, name: id, stats: { power: 800, dex: 800, vit: 900, spi: 700, int: 600, luck: 600 } });
+  const enemy = createEnemy({ name: 'e', stat: 800, dp: 1e9, hp: 1e9, threshold: 1000, ratio: 10, baseDamage: 1000 });
+  let s = createBattle({ members: ['a', 'b', 'c', 'd', 'e', 'f'].map(mk), enemy, sp: 50 });
+  // 後衛(4番目以降)は行動できない
+  assert.throws(() => useSkill(s, { casterId: 'd', skill: SKILL }, cat), /後衛/);
+  // 前衛の入れ替え: dを前衛へ、aを後衛へ
+  s = swapMembers(s, 'a', 'd');
+  assert.deepEqual(s.members.map((m) => m.id), ['d', 'b', 'c', 'a', 'e', 'f']);
+  assert.throws(() => useSkill(s, { casterId: 'a', skill: SKILL }, cat), /後衛/);
+  // 前衛3人が1ターンに1回ずつ行動できる
+  for (const id of ['d', 'b', 'c']) s = useSkill(s, { casterId: id, skill: SKILL }, cat).state;
+  assert.equal(s.members.slice(0, 3).every((m) => m.acted), true);
+  assert.equal(s.members.slice(3).every((m) => !m.acted), true);
+  // OD中は前衛が改めて行動でき、割り込み発動なら終了後に味方の行動は終わる
+  s.od.gauge = 100;
+  s = activateOd(s, true, 1);
+  assert.equal(s.members.every((m) => !m.acted), true);
+  s = useSkill(s, { casterId: 'd', skill: SKILL }, cat).state;
+  s = endOdAction(s);
+  assert.equal(s.od.active, false);
+  assert.equal(s.members.every((m) => m.acted), true);
+  s = endTurn(s);
+  assert.equal(s.members.every((m) => !m.acted), true);
+}
+
+// ── 敵の攻撃: 被弾するのは前衛のみ。DP→HPの順に減る ──
+{
+  const mk = (id: string, vit: number, spi: number) => createMember({ id, name: id, stats: { power: 0, dex: 0, vit, spi, int: 0, luck: 0 }, dp: 1500, maxDp: 1500, hp: 3000, maxHp: 3000 });
+  const enemy = createEnemy({ name: 'e', stat: 800, dp: 1, hp: 1, threshold: 1000, ratio: 10, baseDamage: 1000 });
+  const s = createBattle({ members: [mk('a', 800, 800), mk('b', 800, 800), mk('c', 1900, 1900), mk('back', 100, 100)], enemy });
+  // 単体: 防御 (800×2+800)/3=800 = 敵能力値 → 倍率1 → 1000 × 攻撃倍率1.5 = 1500(DPだけで受ける)
+  const one = enemyAttack(s, { kind: 'single', targetId: 'a', power: 1.5 });
+  assert.equal(one.results.length, 1);
+  assert.equal(one.results[0].damage, 1500);
+  assert.equal(one.state.members[0].dp, 0);
+  assert.equal(one.state.members[0].hp, 3000);
+  assert.equal(s.members[0].dp, 1500); // 元の状態は変わらない
+  // もう一度受けるとDPが0なのでHPが減る
+  const two = enemyAttack(one.state, { kind: 'single', targetId: 'a', power: 1 });
+  assert.equal(two.state.members[0].hp, 2000);
+  // 全体: 前衛3人だけ(後衛は受けない)。能力値が敵+閾値以上(1900 ≥ 800+1000)のcは1ダメージ固定
+  const all = enemyAttack(s, { kind: 'all', power: 1 });
+  assert.deepEqual(all.results.map((r) => r.id), ['a', 'b', 'c']);
+  assert.equal(all.results[2].damage, 1);
+  assert.equal(all.state.members[3].dp, 1500); // 後衛は無傷
+  // 厄で敵能力値が下がると被ダメが減る
+  const jinxed = cloneState(s);
+  jinxed.enemy.pool.add({ id: 'j', icon: 'jinx', value: 20, turns: 3 });
+  assert.ok(enemyAttack(jinxed, { kind: 'single', targetId: 'a', power: 1 }).results[0].damage < 1000);
+  assert.throws(() => enemyAttack(s, { kind: 'single', targetId: 'back', power: 1 }), /対象/);
+}
+
+// ── 装備: 属性リング・その他アクセサリ・ピアス ──
+{
+  const run = (mutate: (s: BattleState) => void, dp = 55_000_000) => {
+    const s = csvCase(dp);
+    mutate(s);
+    return useSkill(s, { casterId: 'kanon', skill: SKILL, skillLevel: 10, orbEnhance: 5 }, cat).result;
+  };
+  const base = run(() => {});
+  const atkFrame = base.breakdown!.atkFrame; // 14.311
+  // 属性リング+4(10%)とその他アクセサリ(5%)は攻撃バフ枠に加算される
+  const ring = run((s) => { s.members[0].equipment = { ringPct: 0.1, otherAtk: 0.05, destructionBuff: 0, piercing: { type: 'none', rate: 0 } }; });
+  near(ring.breakdown!.equipAtk, 0.15);
+  near(ring.damage / base.damage, (atkFrame + 0.15) / atkFrame, 1e-9);
+  // ブレイクピアス15%: 10hitなので+5%。DPブレイク前のヒットに効く(今回はDPが厚いので全ヒット)
+  const brk = run((s) => { s.members[0].equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0, piercing: { type: 'break', rate: 15 } }; });
+  near(brk.damage / base.damage, (atkFrame + 0.05) / atkFrame, 1e-9);
+  // アタックピアスはDPブレイク後のヒットだけ。DPが厚くて破壊されない場合は効果なし
+  const atk = run((s) => { s.members[0].equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0, piercing: { type: 'attack', rate: 15 } }; });
+  near(atk.damage, base.damage, 1e-6);
+  // ブラストピアスは破壊率バフ: DPブレイク後のダメージが増える
+  const thin = run(() => {}, 1_000_000);
+  const blast = run((s) => { s.members[0].equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0, piercing: { type: 'blast', rate: 15 } }; }, 1_000_000);
+  near(blast.breakdown!.blast, 0.15);
+  assert.ok(blast.damage > thin.damage);
+  // ドライブピアス: スキル攻撃1hitのOD増加が (1+ドライブ) 倍。10hit・15%なら 2.5%×1.15=2.87%(小数第4位で切り捨て) × 13hit
+  const odBase = run((s) => { s.od = { gauge: 0, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' }; });
+  const drv = run((s) => { s.od = { gauge: 0, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' }; s.members[0].equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0, piercing: { type: 'drive', rate: 15 } }; });
+  near(odBase.odGain, 32.5);
+  near(drv.breakdown!.odPerHit, 2.87, 1e-9);
+  near(drv.odGain, 13 * 2.87, 1e-9);
+  assert.equal(drv.breakdown!.totalHits, 13);
+  // OD増加パッシブ: 自己(瑞原あいな+5%)と前衛全体(室伏理沙+20%)。全体は同じキャラを2回数えない
+  const pas = run((s) => {
+    s.od = { gauge: 0, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' };
+    s.members[0].odSelfPct = 5;
+    const risa = createMember({ id: 'risa', name: '室伏理沙', character: '室伏理沙', stats: s.members[0].stats, odAllPct: 20 });
+    const risa2 = createMember({ id: 'risa2', name: '室伏理沙', character: '室伏理沙', stats: s.members[0].stats, odAllPct: 20 });
+    s.members.push(risa, risa2);
+  });
+  near(pas.breakdown!.odPerHit, 3.12, 1e-9); // 2.5% × (1 + 0.05 + 0.20) = 3.125 → 3.12
+  // チェーン等の破壊率バフ: DPブレイク後のダメージが増える
+  const chain = run((s) => { s.members[0].equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0.1, piercing: { type: 'none', rate: 0 } }; }, 1_000_000);
+  assert.ok(chain.damage > thin.damage);
+  near(chain.breakdown!.chain, 0.1);
+  // 種別2(総攻撃など)には破壊率バフ・ブラスト/ドライブ・チェーンが効かない
+  const sp2 = cat.skills.get(SKILL)!;
+  cat.skills.set('特殊種別2', { ...sp2, name: '特殊種別2', kind: 2 });
+  const sp = useSkill(
+    (() => { const s = csvCase(1_000_000); s.members[0].equipment = { ringPct: 0, otherAtk: 0, destructionBuff: 0.1, piercing: { type: 'blast', rate: 15 } }; return s; })(),
+    { casterId: 'kanon', skill: '特殊種別2', skillLevel: 10, orbEnhance: 5 }, cat,
+  ).result;
+  near(sp.breakdown!.blast, 0);
+  near(sp.breakdown!.chain, 0);
 }
 
 console.log('battle tests passed');
