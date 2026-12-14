@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { loadCatalog } from './helpers.ts';
 import {
-  createBattle, createEnemy, createMember, useSkill, startTurn, activateOd, endOdAction, endTurn, normalAttack, swapMembers, enemyAttack, cloneState,
+  createBattle, createEnemy, createMember, useSkill, startTurn, activateOd, endOdAction, endTurn, normalAttack, swapMembers, enemyAttack, cloneState, moveMember, orderPlans, runRound,
 } from '../src/engine/battle.ts';
-import type { BattleState, Catalog } from '../src/engine/battle.ts';
+import type { BattleState, Catalog, EnemyPlan, Plan, SkillRec } from '../src/engine/battle.ts';
 
 const near = (a: number, b: number, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} !~ ${b}`);
 const SKILL = 'フィンブル・ダンス(氷)';
@@ -262,6 +262,87 @@ function csvCase(dp = 55_000_000): BattleState {
   ).result;
   near(sp.breakdown!.blast, 0);
   near(sp.breakdown!.chain, 0);
+}
+
+// ── 1ターンの進行: 行動の予定 → 行動開始 ──
+{
+  const mkS = (name: string, over: Partial<SkillRec>): SkillRec => ({ name, weapon: null, element: null, target: null, hits: 0, sp: 2, spEquiv: 2, note: null, hitWeights: [], ...over });
+  const c2 = loadCatalog(true);
+  c2.grants.delete(SKILL);
+  c2.skills.set('支援', mkS('支援', { effects: [{ trigger: 'cast', cond: {}, kind: 'sp', target: { t: 'all' }, amount: 3 }] }));
+  c2.skills.set('追撃専用', mkS('追撃専用', { allowBack: true }));
+  const mk = (id: string, sp = 20) => createMember({ id, name: id, stats: { power: 900, dex: 800, vit: 800, spi: 800, int: 600, luck: 600 }, sp });
+  const base = (): BattleState => createBattle({ members: ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => mk(id)), enemy: createEnemy({ name: 'e', stat: 600, dp: 1e9, hp: 1e9, affinity: { 斬: 1, 氷: 1 } }) });
+  const atk = (id: string): Plan => ({ casterId: id, kind: 'skill', skill: SKILL, skillLevel: 1 });
+  const none: EnemyPlan = { attack: false, kind: 'all', power: 1 };
+
+  // 並び順の入れ替え(左右の移動で前衛・後衛をまたぐ)
+  let s = base();
+  assert.deepEqual(moveMember(s, 'c', -1).members.map((m) => m.id), ['a', 'c', 'b', 'd', 'e', 'f']);
+  assert.deepEqual(moveMember(s, 'c', 1).members.map((m) => m.id), ['a', 'b', 'd', 'c', 'e', 'f']); // cが後衛1番目へ
+  assert.equal(moveMember(s, 'a', -1), s); // 端はそのまま
+
+  // 実行順: 攻撃を伴わないスキルが先、それぞれ左から
+  const plans: Plan[] = [atk('a'), { casterId: 'b', kind: 'skill', skill: '支援' }, atk('c')];
+  assert.deepEqual(orderPlans(s, plans, c2).map((p) => p.casterId), ['b', 'a', 'c']);
+  s = moveMember(moveMember(s, 'c', -1), 'c', -1); // c, a, b の順に
+  assert.deepEqual(orderPlans(s, plans, c2).map((p) => p.casterId), ['b', 'c', 'a']);
+  assert.deepEqual(orderPlans(s, [{ casterId: 'a', kind: 'pass' }, atk('b')], c2).map((p) => p.casterId), ['b']); // 何もしない予定は除く
+
+  // 先にターン開始が必要
+  s = base();
+  assert.throws(() => runRound(s, [atk('a')], none, c2), /ターン開始/);
+  s = startTurn(s);
+  assert.throws(() => startTurn(s), /すでに開始/);
+
+  // 行動開始: 味方の行動 → 敵の行動 → ターン終了 → 次のターン開始
+  const enemyHit: EnemyPlan = { attack: true, kind: 'all', power: 1 };
+  const r = runRound(s, [atk('a'), { casterId: 'b', kind: 'skill', skill: '支援' }, { casterId: 'c', kind: 'normal' }], enemyHit, c2);
+  assert.deepEqual(r.round.entries.map((e) => e.memberId), ['b', 'a', 'c']); // 支援が最初
+  assert.equal(r.round.turnEnded, true);
+  assert.equal(r.state.turn, 2);
+  assert.equal(r.state.turnStarted, true); // 次のターンはもう開始済み(SP回復済み)
+  assert.ok(r.round.taken && r.round.taken.length === 3); // 敵の攻撃は前衛3人
+  assert.ok(r.state.members.slice(0, 3).every((m) => !m.acted));
+  // SP(上限20): 支援が先に発動するので、aは 20(+3は上限で切られる)→ SKILL(13)で7 → 次ターン開始で+2 = 9
+  assert.equal(r.state.members[0].sp, 9);
+  assert.equal(r.state.members[1].sp, 20); // b: 20-2=18 → 全員+3で20(上限) → +2も上限
+  assert.equal(r.state.members[3].sp, 20); // 後衛も毎ターン+2(上限20)
+  near(r.state.od.gauge, 10 * 2.5 + 7.5);
+  assert.equal(s.turn, 1); // 元の状態は変わらない
+
+  // 実行できない行動が1つでもあれば、全体が実行されない
+  const poor = cloneState(s); poor.members[2].sp = 1;
+  assert.throws(() => runRound(poor, [atk('a'), atk('b'), atk('c')], none, c2), /SP不足/);
+  assert.equal(poor.members[0].sp, 20);
+
+  // 後衛は行動できない。追撃でしか発動しないスキルだけは後衛でも使える
+  assert.throws(() => runRound(s, [atk('d')], none, c2), /後衛/);
+  const back = runRound(s, [{ casterId: 'd', kind: 'skill', skill: '追撃専用' }], none, c2);
+  assert.equal(back.round.entries[0].memberId, 'd');
+
+  // OD(行動前に発動): OD中の行動ターンは敵が行動せず、ターンも進まない。終わると通常の行動選択に戻る
+  let od = cloneState(s); od.od.gauge = 100;
+  od = activateOd(od, false, 1); // 追加行動1
+  const odRound = runRound(od, [atk('a')], enemyHit, c2);
+  assert.equal(odRound.round.turnEnded, false);
+  assert.equal(odRound.round.taken, null);
+  assert.equal(odRound.state.od.active, false);
+  assert.equal(odRound.state.turn, 1);
+  assert.equal(odRound.state.members[0].acted, false); // 発動前の状況(未行動)に戻る
+  const afterOd = runRound(odRound.state, [atk('b')], enemyHit, c2); // 通常の行動選択に戻っている
+  assert.equal(afterOd.round.turnEnded, true);
+
+  // OD(割り込み): その行動のあとにOD。残りの味方の行動は行われず、OD後に敵の行動 → ターン終了
+  let it = cloneState(s); it.od.gauge = 100;
+  const cut = runRound(it, [{ ...atk('a'), odAfter: 1 }, atk('b'), atk('c')], enemyHit, c2);
+  assert.deepEqual(cut.round.entries.map((e) => e.memberId), ['a']); // b, c は行動しない
+  assert.equal(cut.state.od.active, true);
+  assert.equal(cut.round.turnEnded, false);
+  const odTurn = runRound(cut.state, [atk('b')], enemyHit, c2); // OD1の追加行動
+  assert.equal(odTurn.round.turnEnded, true); // OD後は敵の行動 → ターン終了
+  assert.ok(odTurn.round.taken);
+  assert.equal(odTurn.state.turn, 2);
 }
 
 console.log('battle tests passed');

@@ -151,12 +151,33 @@ export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
         if (fx.length) r.effects = fx;
         if (minSp !== undefined) r.minSp = minSp;
         if (usesMax !== undefined) r.usesMax = usesMax;
+        if (/追撃でのみ発動可能/.test(text)) r.allowBack = true;
+        // 閾値から逆算した推定の消費SPは、資料に消費SPがあれば置き換える
+        if (r.spDerived && /^\d/.test(String(e.row.sp ?? '').normalize('NFKC'))) { r.sp = sp; r.spEquiv = sp; r.spDerived = false; }
       }
     } else if (fx.length) {
       cat.skills.set(e.row.name, {
         name: e.row.name, weapon: null, element: null, target: null, hits: 0, sp, spEquiv: sp, note: text.slice(0, 60),
-        hitWeights: [], user: e.row.character, kind: null, effects: fx, minSp, usesMax,
+        hitWeights: [], user: e.row.character, kind: null, effects: fx, minSp, usesMax, allowBack: /追撃でのみ発動可能/.test(text) || undefined,
       });
+    }
+  }
+  // 使用者の分からないスキル(バフ・デバフ専用)は、名前だけで資料の消費SPを探す。資料に同名で消費SPが1通りだけのときに採用する
+  const spByBase = new Map<string, { sps: Set<number>; users: Set<string> }>();
+  for (const e of entries) {
+    if (!isSkillKind(e.row.kind) || !/^\d/.test(String(e.row.sp ?? '').normalize('NFKC'))) continue;
+    const k = baseSkillName(e.row.name);
+    if (!spByBase.has(k)) spByBase.set(k, { sps: new Set(), users: new Set() });
+    spByBase.get(k)!.sps.add(parseSpField(e.row.sp, '').sp);
+    spByBase.get(k)!.users.add(e.row.character);
+  }
+  for (const r of cat.skills.values()) {
+    if (!r.spDerived) continue;
+    const hit = spByBase.get(baseSkillName(r.name));
+    if (hit && hit.sps.size === 1) {
+      const sp = [...hit.sps][0];
+      r.sp = sp; r.spEquiv = sp; r.spDerived = false;
+      if (!r.user && hit.users.size === 1) r.user = [...hit.users][0];
     }
   }
 }

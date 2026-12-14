@@ -118,7 +118,7 @@ const sps = (s: BattleState) => s.members.map((m) => m.sp);
 {
   let s = party({ a: ['ターン開始時、前衛にいると自身のSP+1'], d: ['ターン開始時、前衛にいると自身のSP+1'] });
   s = startTurn(s);
-  assert.deepEqual(sps(s).slice(0, 4), [10 + 2 + 1, 10 + 2, 10 + 2, 10]); // 後衛dは前衛限定の効果なので増えない(後衛の基本回復は0)
+  assert.deepEqual(sps(s).slice(0, 4), [10 + 2 + 1, 10 + 2, 10 + 2, 10 + 2]); // 後衛も毎ターン+2。前衛限定の+1はaだけ(後衛dには入らない)
 }
 
 // 属性スタイルのSP / 自身以外

@@ -299,3 +299,21 @@ details.abilities summary { font-size: 12px; color: var(--muted); }
 .pill.part { color: var(--sp); }
 .pill.none { color: var(--muted); }
 ul.notes { margin: 8px 0 0; padding-left: 18px; color: var(--ink); font-size: 13px; }
+
+/* 行動の予定 */
+.turn-hint { font-weight: 400; font-size: 12px; color: var(--muted); margin-left: 8px; }
+.actor em { font-style: normal; font-size: 11px; color: var(--muted); }
+.actor em.set { color: var(--buff); font-weight: 700; }
+.actor.back { opacity: 0.75; }
+.movers { display: inline-flex; }
+.movers .ghost { padding: 2px 6px; }
+.steps { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+table.order td, table.order th { white-space: nowrap; }
+table.order tr.bad td { color: var(--burn); }
+.warn { color: var(--burn); font-size: 11px; }
+.enemy-plan { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: flex-end; margin: 12px 0 8px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.enemy-plan label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.enemy-plan label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--ink); font-size: 13px; }
+.result-entry { padding: 8px 0; border-top: 1px solid var(--line); }
+.result-entry:first-of-type { border-top: 0; }
+.slot, .badge { white-space: nowrap; }

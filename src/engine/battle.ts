@@ -62,6 +62,8 @@ export interface SkillRec {
   minSp?: number;
   /** 出撃中に使える回数の上限(マスターのアクティブなど) */
   usesMax?: number;
+  /** 後衛でも行動できる(「追撃でのみ発動可能」なスキル。追撃は実装しないので、使うかどうかは利用者が決める) */
+  allowBack?: boolean;
   /** true: スキル表に無く、付与効果の閾値から消費SPを逆算した値(付帯効果で多少ずれる) */
   spDerived?: boolean;
 }
@@ -144,7 +146,7 @@ export interface Enemy {
 
 export interface BattleConfig {
   spPerTurn: number; // ターン開始時のSP回復(前衛)
-  spPerTurnBack: number; // [要確認] 後衛のSP回復(既定0。「後衛のSPを毎ターン+1」というアビリティがあるため)
+  spPerTurnBack: number; // ターン開始時の後衛のSP回復(前衛と同じく2)
   /** 確率で発動する効果の扱い。never=発動しない / always=必ず発動する */
   chanceMode: 'never' | 'always';
   battleType: 'scoreAttackEx' | 'other';
@@ -154,7 +156,7 @@ export interface BattleConfig {
 
 export const DEFAULT_CONFIG: BattleConfig = {
   spPerTurn: 2,
-  spPerTurnBack: 0,
+  spPerTurnBack: 2,
   chanceMode: 'never',
   battleType: 'other',
   comboChunk: 0.25,
@@ -178,6 +180,8 @@ export interface BattleState {
   turn: number;
   /** 「バトル開始時」の効果を適用済みか */
   started: boolean;
+  /** 今のターンを開始済みか(SP回復・ターン開始時のアビリティを適用したか)。ターンの行動は開始済みでないと行えない */
+  turnStarted: boolean;
   od: OdPhase;
   members: Member[];
   enemy: Enemy;
@@ -192,7 +196,7 @@ export function createMember(m: Partial<Member> & { id: string; name: string; st
     character: null, styleId: null,
     hp: 10000, maxHp: 10000, dp: 10000, maxDp: 10000, acted: false,
     passiveAtk: 0, destructionBonus: 0, spRegenBonus: 0, equipment: NO_EQUIPMENT, odSelfPct: 0, odAllPct: 0,
-    sp: 5, spCap: BASE_SP_CAP, element: null, abilities: [], used: {}, uses: {}, pool: new EffectPool(), ...m,
+    sp: 1, spCap: BASE_SP_CAP, element: null, abilities: [], used: {}, uses: {}, pool: new EffectPool(), ...m,
   };
 }
 
@@ -220,6 +224,7 @@ export function createBattle(p: {
   return {
     turn: 1,
     started: false,
+    turnStarted: false,
     od: { gauge: 0, active: false, level: 0, actionsLeft: 0, afterOd: 'enemyTurn' },
     members: p.members,
     enemy: p.enemy,
@@ -466,7 +471,7 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     const ally = s.members.find((x) => x.id === a.allyTargetId);
     if (!ally || (castFx.some((e) => e.kind === 'sp' && e.target.t === 'singleOther') && ally === m)) throw new Error('SPを上げる味方を選んでください');
   }
-  if (s.members.indexOf(m) >= FRONT_SIZE) throw new Error(`${m.name}は後衛のため行動できません`);
+  if (s.members.indexOf(m) >= FRONT_SIZE && !rec.allowBack) throw new Error(`${m.name}は後衛のため行動できません`);
   if (m.acted) throw new Error(`${m.name}は今回の行動ターンに行動済みです`);
   m.acted = true;
 
@@ -612,6 +617,20 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   return { state: s, result: { damage, dpDamage, hpDamage, odGain, broke, grants: applied, affinity, notes, breakdown } };
 }
 
+/** 前衛のキャラが通常攻撃を行う(行動済みにして、ODゲージ+7.5%)。ダメージ計算は未実装 */
+export function performNormalAttack(prev: BattleState, memberId: string): BattleState {
+  const s = cloneState(prev);
+  const i = s.members.findIndex((m) => m.id === memberId);
+  if (i < 0) throw new Error('キャラが見つかりません');
+  const m = s.members[i];
+  if (i >= FRONT_SIZE) throw new Error(`${m.name}は後衛のため行動できません`);
+  if (m.acted) throw new Error(`${m.name}は今回の行動ターンに行動済みです`);
+  m.acted = true;
+  s.od.gauge = addOdForAttack({ gauge: s.od.gauge }, { type: 'normal', hits: 3, affinityOk: true }).gauge;
+  s.log.push(`T${s.turn} ${m.name}: 通常攻撃 OD+7.5%`);
+  return s;
+}
+
 /** 通常攻撃。ダメージ計算は未実装(威力データ未取り込み)で、OD増加のみ反映する */
 export function normalAttack(prev: BattleState, affinityOk = true): BattleState {
   const s = cloneState(prev);
@@ -626,7 +645,9 @@ export function normalAttack(prev: BattleState, affinityOk = true): BattleState 
  * そのあと「ターン開始時」のアビリティ効果が発動する。
  */
 export function startTurn(prev: BattleState): BattleState {
+  if (prev.turnStarted) throw new Error('このターンはすでに開始しています');
   const s = cloneState(prev);
+  s.turnStarted = true;
   if (!s.od.active) {
     s.members.forEach((m, i) => giveSp(m, i < FRONT_SIZE ? s.config.spPerTurn + m.spRegenBonus : s.config.spPerTurnBack));
     const notes: string[] = [];
@@ -690,6 +711,7 @@ export function endTurn(prev: BattleState): BattleState {
   s.members.forEach((m) => { m.pool.tick(); m.acted = false; });
   s.enemy.pool.tick();
   s.turn += 1;
+  s.turnStarted = false;
   return s;
 }
 
@@ -701,6 +723,116 @@ export function swapMembers(prev: BattleState, aId: string, bId: string): Battle
   if (i < 0 || j < 0) throw new Error('キャラが見つかりません');
   [s.members[i], s.members[j]] = [s.members[j], s.members[i]];
   return s;
+}
+
+/** 左(delta=-1)または右(+1)の隣と入れ替える。0〜2番目が前衛、3〜5番目が後衛。並び順は行動順にもなる */
+export function moveMember(prev: BattleState, id: string, delta: -1 | 1): BattleState {
+  const i = prev.members.findIndex((m) => m.id === id);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= prev.members.length) return prev;
+  return swapMembers(prev, id, prev.members[j].id);
+}
+
+// ───────────────────────── 行動の予定と、1ターンの進行 ─────────────────────────
+
+export interface Plan extends Omit<SkillAction, 'skill'> {
+  /** skill: スキルを使う / normal: 通常攻撃 / pass: 何もしない */
+  kind: 'skill' | 'normal' | 'pass';
+  skill?: string;
+  /** この行動のあとにODを割り込ませる(レベル)。残りの味方の行動は行われず、OD後に敵の行動になる */
+  odAfter?: 1 | 2 | 3;
+}
+
+export interface EnemyPlan {
+  attack: boolean;
+  kind: 'single' | 'all';
+  targetId?: string;
+  power: number;
+}
+
+export interface RoundEntry {
+  memberId: string;
+  name: string;
+  label: string;
+  result?: SkillResult;
+}
+
+export interface RoundResult {
+  entries: RoundEntry[];
+  taken: TakenResult[] | null;
+  /** 敵の行動まで終わり、次のターンの開始まで進んだか(OD中・割り込み中はfalse) */
+  turnEnded: boolean;
+  notes: string[];
+}
+
+const isAttackRec = (r: SkillRec) => r.hitWeights.length > 0 && r.weapon !== null && r.element !== null && r.target !== null;
+
+/**
+ * 実行順に並べる。攻撃を伴わないスキル(エンハンスなど)は、ダメージを与える行動より先。
+ * それぞれの中では、並び順が左のキャラから。何もしない予定は除く。
+ */
+export function orderPlans(s: BattleState, plans: Plan[], cat: Catalog): Plan[] {
+  const pos = (p: Plan) => s.members.findIndex((m) => m.id === p.casterId);
+  const support = (p: Plan) => p.kind === 'skill' && p.skill !== undefined && cat.skills.has(p.skill) && !isAttackRec(cat.skills.get(p.skill)!);
+  return plans
+    .filter((p) => p.kind !== 'pass')
+    .sort((a, b) => Number(!support(a)) - Number(!support(b)) || pos(a) - pos(b));
+}
+
+/**
+ * 「行動開始」。味方の行動(全員ぶん)を順に実行し、続けて敵の行動、ターン終了、次のターン開始まで進める。
+ * ・OD中は、1行動ターンぶんだけ実行する(敵は行動せず、ターンも進まない)。OD終了後は、割り込み発動なら敵の行動、行動前発動なら通常の行動選択に戻る
+ * ・どれか1つでも実行できない行動(SP不足など)があると、全体が実行されずエラーになる
+ */
+export function runRound(prev: BattleState, plans: Plan[], enemyPlan: EnemyPlan, cat: Catalog): { state: BattleState; round: RoundResult } {
+  let s = cloneState(prev);
+  const inOd = s.od.active;
+  if (!inOd && !s.turnStarted) throw new Error('先に「ターン開始」を押してください');
+  const entries: RoundEntry[] = [];
+  const notes: string[] = [];
+  let interrupted = false;
+
+  for (const p of orderPlans(s, plans, cat)) {
+    const m = s.members.find((x) => x.id === p.casterId);
+    if (!m) throw new Error('行動予定のキャラが編成にいません');
+    if (p.kind === 'normal') {
+      s = performNormalAttack(s, p.casterId);
+      entries.push({ memberId: m.id, name: m.name, label: '通常攻撃' });
+    } else if (p.kind === 'skill' && p.skill) {
+      const r = useSkill(s, { ...p, skill: p.skill }, cat);
+      s = r.state;
+      entries.push({ memberId: m.id, name: m.name, label: p.skill, result: r.result });
+    }
+    if (p.odAfter && !s.od.active) {
+      s = activateOd(s, true, p.odAfter);
+      notes.push(`${m.name}の行動のあとにOD${p.odAfter}を割り込ませた`);
+      interrupted = true;
+      break; // 残りの味方の行動は行われない
+    }
+  }
+
+  let goEnemy = false;
+  if (interrupted) {
+    goEnemy = false; // OD中の行動ターンを先に行う
+  } else if (inOd) {
+    s = endOdAction(s);
+    goEnemy = !s.od.active && s.od.afterOd === 'enemyTurn';
+  } else {
+    goEnemy = true;
+  }
+
+  let taken: TakenResult[] | null = null;
+  let turnEnded = false;
+  if (goEnemy) {
+    if (enemyPlan.attack) {
+      const r = enemyAttack(s, { kind: enemyPlan.kind, targetId: enemyPlan.targetId, power: enemyPlan.power });
+      s = r.state;
+      taken = r.results;
+    }
+    s = startTurn(endTurn(s)); // ターン終了 → 次のターン開始(SP回復・ターン開始時のアビリティ)
+    turnEnded = true;
+  }
+  return { state: s, round: { entries, taken, turnEnded, notes } };
 }
 
 // ───────────────────────── 敵の攻撃(被弾) ─────────────────────────

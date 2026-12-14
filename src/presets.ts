@@ -51,5 +51,5 @@ export function emptyBattle(): BattleState {
     name: '仮想敵', stat: 500, dp: 50_000_000, hp: 1_000_000_000, dr: 6, destructionCap: 9.99,
     affinity: { 斬: 1, 突: 1, 打: 1, 火: 1, 氷: 1, 雷: 1, 光: 1, 闇: 1, 無: 1 },
   });
-  return createBattle({ members, enemy, sp: 5 });
+  return createBattle({ members, enemy });
 }
