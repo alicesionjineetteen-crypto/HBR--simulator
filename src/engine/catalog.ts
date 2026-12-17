@@ -43,6 +43,7 @@ export function buildCatalog(d: RawData): Catalog {
       spEquiv: Number(r.spEquiv ?? r.sp ?? 0),
       note: r.note ?? null,
       hitWeights: (r.hitWeights ?? []).map(Number),
+      isEx: !!r.isEx,
       user: r.user ?? null,
       kind: r.kind ?? null,
     });
@@ -63,7 +64,8 @@ export function buildCatalog(d: RawData): Catalog {
         icon, side: 'self', kind: 'buff',
         min: pct(r['下限値']), max: pct(r['上限値']), threshold: Number(r['閾値'] ?? 0),
         orbMax: Number(r['宝珠強化上限'] ?? 0), levelMax: Number(r['LV上限'] ?? 1),
-        preAttack: Number(r['攻撃前付与'] ?? 0) === 1, ...extra,
+        preAttack: Number(r['攻撃前付与'] ?? 0) === 1,
+        ...(r['属性'] && r['属性'] !== 'ー' ? { element: r['属性'] } : {}), ...extra,
       });
     }
   };
@@ -88,6 +90,7 @@ export function buildCatalog(d: RawData): Catalog {
     push(r['スキル名'], {
       icon: 'elemField', side: 'self', kind: 'buff',
       min: pct(r['効果値']), max: pct(r['効果値']), threshold: 0, orbMax: 0, levelMax: 1, preAttack: true, fixed: true,
+      ...(r['属性'] && r['属性'] !== 'ー' ? { element: r['属性'] } : {}),
     });
   }
 
@@ -145,20 +148,34 @@ export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
     const text = e.row.text.normalize('NFKC');
     const minSp = /SP(?:が)?0以上(?:で|であれば)?(?:のみ)?使用可能/.test(text) ? 0 : (() => { const m = /SPが(\d+)以上のときのみ使用可能/.exec(text); return m ? Number(m[1]) : undefined; })();
     const { sp, usesMax } = parseSpField(e.row.sp, text);
+    // 効果文のターン数が1種類だけなら、デバフの持続ターンに使う
+    const turnSet = new Set([...text.matchAll(/\((\d+)ターン\)/g)].map((m) => Number(m[1])));
+    const textTurns = turnSet.size === 1 ? [...turnSet][0] : undefined;
+    const shadow = Number(/自身を影分身状態\((\d+)回\)/.exec(text)?.[1]) || undefined;
+    const utahimeTurns = Number(/味方全体を(\d+)ターン歌姫の加護状態/.exec(text)?.[1]) || undefined;
+    const extra = {
+      shadow, utahimeTurns, shadowHalfSp: /影分身中は消費SPが半減/.test(text) || undefined,
+      ...(e.row.kind.startsWith('EXスキル') ? { isEx: true } : {}), usesLimited: /回限定/.test(`${e.row.sp} ${text}`) || undefined,
+    };
+    const epCost = Number(/^EP[:：](\d+)/.exec(String(e.row.sp ?? '').normalize('NFKC'))?.[1]) || undefined;
+    const epGain = Number(/自身のEPを(\d+)上昇/.exec(text)?.[1]) || undefined;
+    Object.assign(extra, epCost ? { epCost } : {}, epGain ? { epGain } : {});
     const hits = byKey.get(`${e.row.character}|${baseSkillName(e.row.name)}`) ?? [];
     if (hits.length) {
       for (const r of hits) {
         if (fx.length) r.effects = fx;
+        Object.assign(r, extra);
+        if (textTurns !== undefined) r.textTurns = textTurns;
         if (minSp !== undefined) r.minSp = minSp;
         if (usesMax !== undefined) r.usesMax = usesMax;
         if (/追撃でのみ発動可能/.test(text)) r.allowBack = true;
         // 閾値から逆算した推定の消費SPは、資料に消費SPがあれば置き換える
         if (r.spDerived && /^\d/.test(String(e.row.sp ?? '').normalize('NFKC'))) { r.sp = sp; r.spEquiv = sp; r.spDerived = false; }
       }
-    } else if (fx.length) {
+    } else if (fx.length || shadow || utahimeTurns || epCost || epGain) {
       cat.skills.set(e.row.name, {
         name: e.row.name, weapon: null, element: null, target: null, hits: 0, sp, spEquiv: sp, note: text.slice(0, 60),
-        hitWeights: [], user: e.row.character, kind: null, effects: fx, minSp, usesMax, allowBack: /追撃でのみ発動可能/.test(text) || undefined,
+        hitWeights: [], user: e.row.character, kind: null, effects: fx, minSp, usesMax, allowBack: /追撃でのみ発動可能/.test(text) || undefined, ...extra,
       });
     }
   }
@@ -170,6 +187,22 @@ export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
     if (!spByBase.has(k)) spByBase.set(k, { sps: new Set(), users: new Set() });
     spByBase.get(k)!.sps.add(parseSpField(e.row.sp, '').sp);
     spByBase.get(k)!.users.add(e.row.character);
+  }
+  const key = (s: string) => baseSkillName(s.replace(/【.*?】/g, '')).replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  const skillRows = entries.filter((e) => isSkillKind(e.row.kind) && /^\d/.test(String(e.row.sp ?? '').normalize('NFKC')));
+  for (const r of cat.skills.values()) {
+    if (!r.spDerived) continue;
+    const k = key(r.name);
+    const found = skillRows.filter((e) => {
+      const n = key(e.row.name);
+      return n !== '' && k.startsWith(n) && (k === n || e.row.character.toLowerCase().includes(k.slice(n.length)));
+    });
+    const sps = new Set(found.map((e) => parseSpField(e.row.sp, '').sp));
+    if (sps.size !== 1) continue;
+    r.sp = r.spEquiv = [...sps][0];
+    r.spDerived = false;
+    const users = new Set(found.map((e) => e.row.character));
+    if (!r.user && users.size === 1) r.user = [...users][0];
   }
   for (const r of cat.skills.values()) {
     if (!r.spDerived) continue;

@@ -195,11 +195,14 @@ export const enhanceEffect = (value: number, enhance: number) => value * (1 + en
 // ───────────────────────── 3. バフ/デバフ管理 (まとめ②⑥) ─────────────────────────
 
 export interface Effect {
+  onUse?: boolean; // 攻撃スキルで消費する回数制バフ
   id: string;
   icon: string; // 同一アイコン判定用キー
   value: number;
   turns: number | null; // null = 永続
   source?: string;
+  /** 属性(または武器種)限定のバフ。指定があれば、その属性・武器種のスキルにだけ効く */
+  element?: string;
 }
 
 export interface StackRule {
@@ -248,11 +251,21 @@ export class EffectPool {
     else this.reserved.push(e); // 以降は予約。効果の大きいものから消費
   }
 
+  /** 攻撃スキル使用で、回数制バフ(適用中の最大2つ/種類)を消費し、予約を繰り上げる */
+  consume(keys: (string | null | undefined)[]): void {
+    this.active = this.active.filter((e) => !(e.onUse && (!e.element || keys.includes(e.element))));
+    this.refill();
+  }
+
   /** ターン経過。OD中はターンが進まないので呼ばない */
   tick(): void {
     this.active = this.active
       .map((e) => (e.turns === null ? e : { ...e, turns: e.turns - 1 }))
       .filter((e) => e.turns === null || e.turns > 0);
+    this.refill();
+  }
+
+  private refill(): void {
     const icons = new Set(this.reserved.map((e) => e.icon));
     for (const icon of icons) {
       const r = this.rule(icon);
@@ -272,6 +285,11 @@ export class EffectPool {
 
   list(): { active: Effect[]; reserved: Effect[] } {
     return { active: [...this.active], reserved: [...this.reserved] };
+  }
+
+  /** 同一アイコンの合計。属性限定の効果は、keys のどれかに一致するときだけ数える */
+  totalFor(icon: string, ...keys: (string | null | undefined)[]): number {
+    return this.active.filter((e) => e.icon === icon && (!e.element || keys.includes(e.element))).reduce((a, e) => a + e.value, 0);
   }
 
   /** 同一アイコンの有効な効果値を一覧で返す(上位2つ合算などに使う) */

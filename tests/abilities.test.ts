@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { activeEffects, buildEntries, coverage, parseEffectText, styleKey } from '../src/engine/abilities.ts';
-import { cloneState, createBattle, createEnemy, createMember, startBattle, startTurn, useSkill, endTurn } from '../src/engine/battle.ts';
-import type { BattleState, Member, SkillRec } from '../src/engine/battle.ts';
+import { cloneState, createBattle, createEnemy, createMember, startBattle, startTurn, useSkill, endTurn, runRound, spCostReduction, activateOd, statBonus, setTactics, enemyAttack, activateMode } from '../src/engine/battle.ts';
+import type { BattleState, EnemyPlan, Member, SkillRec } from '../src/engine/battle.ts';
 import { loadAbilityBook, loadCatalog, loadSaEntries } from './helpers.ts';
 
 const near = (a: number, b: number, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} !~ ${b}`);
@@ -224,4 +224,221 @@ const sps = (s: BattleState) => s.members.map((m) => m.sp);
   assert.equal(activeEffects(es, 10).length, 3);
 }
 
+// ── 追加した効果の解釈 ──
+{
+  const one = (x: string, d: 'passive' | 'cast' = 'passive') => parseEffectText(x, d);
+  const e0 = (x: string): any => one(x).effects[0];
+  assert.deepEqual([e0('味方全体の消費SPを常時-1').kind, e0('味方全体の消費SPを常時-1').target.t, e0('味方全体の消費SPを常時-1').amount], ['spCost', 'all', 1]);
+  assert.deepEqual([e0('味方全体の氷属性スタイルの消費SPが常時-1').target.element], ['氷']);
+  // 部隊の全能力と、続く「消費SP-1」は同じ対象
+  const unit = one('31Eの隊員の全能力が常時+10。消費SP-1').effects as any[];
+  assert.deepEqual(unit.map((e) => [e.kind, e.target.t, e.target.unit, e.amount]), [['statAll', 'unit', '31E', 10], ['spCost', 'unit', '31E', 1]]);
+  const names = e0('丸山 豊後 小笠原の全能力が常時+10');
+  assert.deepEqual([names.kind, names.target.names.length], ['statAll', 3]);
+  const cd = e0('味方全体の火属性スタイルのクリティカルダメージを常時+20%');
+  assert.deepEqual([cd.kind, cd.who, cd.element, cd.amount], ['critDamage', 'all', '火', 0.2]);
+  const front = e0('行動開始時に前衛にいると前衛の突属性のスキル攻撃力+10%');
+  assert.deepEqual([front.kind, front.who, front.element, front.trigger], ['skillAtk', 'front', '突', 'actionStart']);
+  assert.deepEqual([e0('自身の連撃数(中ダメージ)を常時+3').kind, e0('自身の連撃数(中ダメージ)を常時+3').size, e0('自身の連撃数(中ダメージ)を常時+3').hits], ['combo', 'comboM', 3]);
+  const gb = e0('バトル開始時、前衛にいると自身の連撃数(大ダメージ)を2回上げる');
+  assert.deepEqual([gb.kind, gb.icon, gb.amount, gb.turns], ['grantBuff', 'comboL', 0.5, null]);
+  const fld = e0('バトル開始時、氷属性強化フィールド(弱)を展開(永続)');
+  assert.deepEqual([fld.kind, fld.icon, fld.element, fld.amount, fld.turns, fld.target], ['grantBuff', 'elemField', '氷', 0.35, null, 'all']);
+  assert.deepEqual([e0('味方全体のスキル使用回数上限+1').kind, e0('敵行動開始時、氷属性弱点の敵の攻撃ステータスを30下げる').amount], ['usesBonus', 30]);
+  const mor = e0('スキル【ときめきスライダー】使用時、自身の士気レベルを2上昇');
+  assert.deepEqual([mor.kind, mor.trigger, mor.skillName, mor.levels], ['morale', 'afterSkill', 'ときめきスライダー', 2]);
+  assert.equal(e0('自身がEXスキル使用後、氷属性スタイルの士気レベルを1上昇(最大レベル5)').trigger, 'afterEx');
+  const cnt = e0('バトル開始時、火属性スタイルが3体以上のとき、味方全体の火属性スキル攻撃力+30%');
+  assert.deepEqual([cnt.cond.elementAtLeast.n, cnt.who, cnt.amount], [3, 'all', 0.3]);
+  const cap = e0('バトル開始時、味方全体のSP+2(SP30まで上限突破可)');
+  assert.deepEqual([cap.kind, cap.cap, cap.amount], ['sp', 30, 2]);
+  // 実データ: 追撃・DP回復・防御力アップ以外の解釈できていない文は、残りの種類が限られている
+  const left = loadSaEntries().filter((e) => e.isAbility).flatMap((e) => e.parsed.unparsed).filter((u) => !/追撃|DP|防御/.test(u));
+  assert.ok(left.length < 130, `${left.length}`);
+}
+
+// ── 追加した効果の実行 ──
+{
+  const mkSkill = (name: string, over: Partial<SkillRec> = {}): SkillRec => ({
+    name, weapon: null, element: null, target: null, hits: 0, sp: 4, spEquiv: 4, note: null, hitWeights: [], ...over,
+  });
+  const c3 = loadCatalog(true);
+  c3.grants.delete(SKILL);
+  const run = (s: BattleState, who = 'a', crit = false) => useSkill(cloneState(s), { casterId: who, skill: SKILL, skillLevel: 10, orbEnhance: 5, crit }, c3);
+
+  // 消費SPの軽減(0より小さくならない)。対象が合わない人には効かない
+  let s = party({ b: ['味方全体の消費SPを常時-3'] }, { sp: 20 });
+  assert.equal(spCostReduction(s, s.members[0]), 3);
+  assert.equal(run(s).state.members[0].sp, 20 - 10); // 消費13 → 10
+  s = party({ b: ['味方全体の消費SPを常時-30'] }, { sp: 20 });
+  assert.equal(run(s).state.members[0].sp, 20); // 0まで
+  s = party({ b: ['味方全体の氷属性スタイルの消費SPが常時-2'] }, { sp: 20, elements: { a: '氷', c: '火' } });
+  assert.equal(run(s, 'a').state.members[0].sp, 20 - 11);
+  assert.equal(run(s, 'c').state.members[2].sp, 20 - 13);
+
+  // 部隊の全能力: 能力値が上がり、スキル効果値が増える
+  const base = party({}, { sp: 20 });
+  const withUnit = party({ b: ['31Eの隊員の全能力が常時+50'] }, { sp: 20 });
+  withUnit.members[0].unit = '31E';
+  assert.ok(run(withUnit).result.breakdown!.skillPower > run(base).result.breakdown!.skillPower);
+  withUnit.members[0].unit = '31A'; // 部隊が違えば効かない
+  near(run(withUnit).result.breakdown!.skillPower, run(base).result.breakdown!.skillPower);
+
+  // クリティカルダメージ: クリティカルのときだけ倍率に乗る。クリティカル率は表示用に出る
+  const cdm = party({ b: ['味方全体の氷属性スキル攻撃力を常時+0%', 'クリティカルダメージ+0%'] }, { sp: 20 });
+  const crit = party({ a: ['味方全体の火属性スタイルのクリティカルダメージを常時+30%'] }, { sp: 20 });
+  near(run(crit, 'a', true).result.breakdown!.critMult, 1.5); // 氷スキルなので火限定は効かない
+  const crit2 = party({ a: ['味方全体の氷属性スタイルのクリティカルダメージを常時+30%'] }, { sp: 20 });
+  crit2.members.forEach((m) => { m.element = '氷'; });
+  const r2 = run(party({ a: ['行動開始時前衛にいると、自身のクリティカルダメージ+30%'] }, { sp: 20 }), 'a', true).result;
+  near(r2.breakdown!.critMult, 1.8);
+  assert.ok(r2.breakdown!.critRate >= 1.5 && r2.breakdown!.critRate <= 10);
+  void cdm;
+
+  // 連撃数(常時): 追加ヒットが増え、OD増加もそのぶん増える(中=12%/hit)
+  const noCombo = run(base).result;
+  const cmb = run(party({ a: ['自身の連撃数(中ダメージ)を常時+3'] }, { sp: 20 })).result;
+  assert.equal(cmb.breakdown!.totalHits - noCombo.breakdown!.totalHits, 3);
+  near(cmb.odGain - noCombo.odGain, 3 * 2.5);
+
+  // 属性限定のバフ付与: 氷のフィールドは氷スキルにだけ効く
+  let fs = party({ a: ['バトル開始時、氷属性強化フィールド(弱)を展開(永続)'] }, { sp: 20 });
+  fs = startBattle(fs);
+  near(fs.members[3].pool.totalFor('elemField', '氷', '斬'), 0.35); // 全員に永続
+  near(fs.members[3].pool.totalFor('elemField', '火', '斬'), 0);
+  near(run(fs, 'b').result.breakdown!.atkFrame - run(party({}, { sp: 20 }), 'b').result.breakdown!.atkFrame, 0.35);
+
+  // 士気: Lv2ごとに全能力+10
+  const mo = party({ a: ['スキル【フィンブル・ダンス】使用時、自身の士気レベルを2上昇'] }, { sp: 20 });
+  const afterFirst = run(mo).state;
+  assert.equal(afterFirst.members[0].morale, 2);
+  const nxt = endTurn(afterFirst);
+  nxt.members[0].sp = 20;
+  const r3 = useSkill(nxt, { casterId: 'a', skill: SKILL, skillLevel: 10, orbEnhance: 5 }, c3).result;
+  assert.equal(statBonus(nxt, nxt.members[0]), 10); // 士気Lv2 = 全能力+10
+  assert.ok(r3);
+  const exSkill = new Map(c3.skills); // EXスキル使用後
+  c3.skills.set(SKILL, { ...c3.skills.get(SKILL)!, isEx: true });
+  const ex = party({ a: ['自身がEXスキル使用後、氷属性スタイルの士気レベルを1上昇(最大レベル5)'] }, { sp: 20, elements: { a: '氷', b: '氷', c: '火' } });
+  const exAfter = run(ex).state;
+  assert.deepEqual(exAfter.members.map((m) => m.morale), [1, 1, 0, 0, 0, 0]);
+  c3.skills.set(SKILL, exSkill.get(SKILL)!);
+
+  // 士気は最大Lv10(全能力+50)
+  const hi = party({}, { sp: 20 }); hi.members[0].morale = 10;
+  assert.equal(statBonus(hi, hi.members[0]), 50);
+
+  // 前衛限定の攻撃バフ(武器種指定)と、編成の属性数の条件
+  const fr = party({ b: ['行動開始時に前衛にいると前衛の斬属性のスキル攻撃力+10%'] }, { sp: 20 });
+  near(run(fr, 'a').result.breakdown!.abilityAtk, 0.1); // 斬属性スキルを使う前衛
+  const el3 = party({ a: ['バトル開始時、氷属性スタイルが3体以上のとき、味方全体の氷属性スキル攻撃力+30%'] }, { sp: 20, elements: { a: '氷', b: '氷' } });
+  near(run(el3).result.breakdown!.abilityAtk, 0); // 2体では効かない
+  el3.members[2].element = '氷';
+  near(run(el3).result.breakdown!.abilityAtk, 0.3);
+
+  // スキル使用回数の上限+1
+  const ub = party({ a: ['味方全体のスキル使用回数上限+1'] }, { sp: 20 });
+  const c4 = loadCatalog(true); c4.skills.set('限定', mkSkill('限定', { sp: 0, spEquiv: 0, usesMax: 1 }));
+  const once = useSkill(ub, { casterId: 'b', skill: '限定' }, c4).state;
+  const twice = useSkill(endTurn(once), { casterId: 'b', skill: '限定' }, c4).state; // 上限2回
+  assert.throws(() => useSkill(endTurn(twice), { casterId: 'b', skill: '限定' }, c4), /使用回数/);
+
+  // 敵行動開始時に、弱点の敵の攻撃ステータスを下げる
+  const guard = (texts: string[]) => {
+    const g = party({ a: texts }, { sp: 20 });
+    g.turnStarted = true;
+    g.enemy.affinity = { 氷: 2 };
+    g.enemy.stat = 700; g.enemy.baseDamage = 1000;
+    const plan: EnemyPlan = { attack: true, kind: 'single', targetId: 'a', power: 1 };
+    return runRound(g, [], plan, c4).round.taken![0].damage;
+  };
+  assert.ok(guard(['敵行動開始時、氷属性弱点の敵の攻撃ステータスを200下げる']) < guard([]));
+  assert.equal(guard(['敵行動開始時、光属性弱点の敵の攻撃ステータスを200下げる']), guard([])); // 弱点でなければ効かない
+
+  // 自身のスキルのOD増加量+N%
+  const od = run(party({ a: ['自身のODゲージ上昇量+20%'] }, { sp: 20 })).result;
+  near(od.breakdown!.odPerHit, 3, 1e-9); // 2.5% × 1.2
+}
+
 console.log('ability tests passed');
+
+// OD消費軽減: 発動条件は変わらず、支払いだけレベル×15%軽減
+{
+  const s = party({ a: ['オーバードライブ発動時のゲージの消費量が常時-15%'] });
+  s.od.gauge = 300;
+  near(activateOd(s, false, 3).od.gauge, 45);
+  s.od.gauge = 85;
+  assert.throws(() => activateOd(s, false, 1));
+}
+
+// 回数制の攻撃バフは攻撃スキルで消費し、予約が繰り上がる
+{
+  const s = party({});
+  const pool = s.members[0].pool;
+  for (const id of ['x', 'y', 'z']) pool.add({ id, icon: 'skillAtk', value: 0.5, turns: null, source: id, onUse: true });
+  pool.tick();
+  near(pool.total('skillAtk'), 1);
+  pool.consume([]);
+  near(pool.total('skillAtk'), 0.5);
+}
+console.log('answer tests passed');
+
+const atk = (s: BattleState) => useSkill(cloneState(s), { casterId: 'a', skill: SKILL, skillLevel: 10, orbEnhance: 5 }, cat).result.breakdown!.atkFrame;
+// タクティクス枠: 超越は氷6人で90%→3回で100%、OD+100は1回だけ
+{
+  let s = party({}, { elements: Object.fromEntries(['a', 'b', 'c', 'd', 'e', 'f'].map((i) => [i, '氷'])), sp: 20 });
+  s = setTactics(s, { t: 'transcend', element: '氷' });
+  assert.equal(s.gauge, 90);
+  const before = atk(s);
+  s.gauge = 100;
+  near(atk(s) - before, 3);
+}
+// シンクロLv3は200%開始、対象部隊は消費SP-1
+{
+  const s0 = party({});
+  s0.members[0].unit = '31A';
+  const s = setTactics(s0, { t: 'sync', unit: '31A', level: 3 });
+  assert.equal(s.gauge, 200);
+  assert.equal(spCostReduction(s, s.members[0]), 1);
+  assert.equal(spCostReduction(s, s.members[1]), 0);
+}
+console.log('tactics tests passed');
+
+// 影分身: 敵の攻撃を無効化して回数を消費する
+{
+  const s = party({ a: ['バトル開始時、自身に影分身(2回)を付与する'] });
+  const b = startBattle(s);
+  assert.equal(b.members[0].shadow, 2);
+  const r = enemyAttack(b, { kind: 'single', targetId: 'a', power: 1 });
+  assert.equal(r.results[0].damage, 0);
+  assert.equal(r.state.members[0].shadow, 1);
+}
+// 歌姫の加護: 通常のEXは回数を超えて使え、「限定」は超えられない
+{
+  const s = party({}, { sp: 20 });
+  s.members[0].utahime = 1;
+  s.members[0].uses[SKILL] = 99;
+  const base = cat.skills.get(SKILL)!;
+  const use = (usesLimited: boolean) => useSkill(cloneState(s), { casterId: 'a', skill: SKILL }, { ...cat, skills: new Map([[SKILL, { ...base, isEx: true, usesMax: 1, usesLimited }]]) });
+  assert.ok(use(false).result);
+  assert.throws(() => use(true));
+}
+console.log('shadow tests passed');
+
+// 鬼神: 攻撃力+300%、3ターン後に1ターン行動不能
+{
+  const s = party({}, { sp: 20 });
+  s.members[0].character = '手塚咲';
+  let k = activateMode(s, 'a', 'kishin');
+  assert.equal(k.od.gauge, s.od.gauge + 15);
+  near(atk(k) - atk(s), 3);
+  k = endTurn(endTurn(endTurn(k)));
+  assert.equal(k.members[0].mode, undefined);
+  assert.equal(k.members[0].stun, 1);
+}
+// EP: バトル開始時+5、上限10
+{
+  const b = startBattle(party({ a: ['バトル開始時、自身のEP+5', 'ターン開始時、自身以外の味方全体のDPを3%減少させ、自身のEP+2'] }));
+  assert.equal(b.members[0].ep, 7);
+}
+console.log('mode tests passed');

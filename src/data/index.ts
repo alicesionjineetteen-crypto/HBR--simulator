@@ -72,3 +72,7 @@ export const masterEntries = abilityBook.masterEntries;
 
 import { attachSaTexts } from '../engine/catalog.ts';
 attachSaTexts(catalog, saEntries);
+
+/** キャラの部隊(31E など)。「○部隊の全能力+N」の対象判定に使う */
+export const characterUnit: Record<string, string> = {};
+for (const e of saEntries) if (e.row.unit && !characterUnit[e.row.character]) characterUnit[e.row.character] = e.row.unit;

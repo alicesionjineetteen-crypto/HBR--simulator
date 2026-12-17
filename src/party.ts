@@ -1,7 +1,7 @@
 import { BASE_SP_CAP, createMember } from './engine/battle.ts';
 import { activeEffects } from './engine/abilities.ts';
 import type { BattleState, Member } from './engine/battle.ts';
-import { characterOd, masterEntries, styleById, styleEntries, stylesOf } from './data/index.ts';
+import { characterOd, characterUnit, masterEntries, styleById, styleEntries, stylesOf } from './data/index.ts';
 import { RING_BONUS } from './engine/engine.ts';
 import { DEFAULT_SETTING, settingFor } from './settings.ts';
 import type { SettingsMap, StyleSetting } from './settings.ts';
@@ -32,6 +32,7 @@ export function applySetting(m: Member, s: StyleSetting): void {
   m.destructionBonus = s.destructionBonus / 100;
   m.spRegenBonus = s.spRegenBonus;
   // アビリティ: スタイルの(開放した凸数までの)アビリティ + キャラのマスタースキル
+  m.unit = m.character ? characterUnit[m.character] ?? null : null;
   m.element = (m.styleId ? styleById.get(m.styleId)?.element : null) ?? null;
   m.abilities = activeEffects([...styleEntries(m.styleId), ...masterEntries(m.character)], s.limitBreak);
   m.spCap = Math.max(BASE_SP_CAP, ...m.abilities.flatMap((fx) => (fx.kind === 'spCap' ? [fx.amount] : [])));

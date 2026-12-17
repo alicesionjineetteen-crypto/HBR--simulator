@@ -4,6 +4,7 @@ import type { EnemyRecord } from '../data/index.ts';
 import {
   FRONT_SIZE, activateOd, cloneState, maxOdLevel, moveMember, orderPlans, runRound, startBattle, startTurn, swapMembers,
 } from '../engine/battle.ts';
+import { MODE_OWNER, activateMode, setTactics } from '../engine/battle.ts';
 import type { BattleState, EnemyPlan, Member, Plan, RoundEntry, SkillResult, TakenResult } from '../engine/battle.ts';
 import { CSV_CASE, csvCase, emptyBattle } from '../presets.ts';
 import { blankMember, setCharacter, setStyle, syncSettings } from '../party.ts';
@@ -55,6 +56,8 @@ function ResultView({ e }: { e: RoundEntry }) {
                 <tr><th>OD倍率</th><td>×{r.breakdown.odMult}</td></tr>
                 <tr><th>攻撃バフ枠{(r.breakdown.equipAtk > 0 || r.breakdown.abilityAtk > 0) && <small>(装備+{pct(r.breakdown.equipAtk, 0)}・アビリティ+{pct(r.breakdown.abilityAtk, 0)}を含む)</small>}</th><td>×{r.breakdown.atkFrame.toFixed(4)}</td></tr>
                 {(r.breakdown.pierceDp > 0 || r.breakdown.pierceHp > 0) && <tr><th>ピアス(攻撃)</th><td>DP中 +{pct(r.breakdown.pierceDp)} / HP中 +{pct(r.breakdown.pierceHp)}</td></tr>}
+                <tr><th>消費SP<small>(消費SP軽減のアビリティ後)</small></th><td>{r.breakdown.spCost}</td></tr>
+                <tr><th>クリティカル率<small>(表示用)</small></th><td>{r.breakdown.critRate.toFixed(1)}%</td></tr>
                 <tr><th>防御デバフ+脆弱</th><td>×{(1 + r.breakdown.defDebuff).toFixed(4)}</td></tr>
                 <tr><th>連撃<small>(追加ヒットを含め全{r.breakdown.totalHits}hit)</small></th><td>×{(1 + r.breakdown.combo).toFixed(2)}</td></tr>
                 <tr><th>OD増加<small>({r.breakdown.totalHits}hit × {r.breakdown.odPerHit.toFixed(2)}%{r.breakdown.drive > 0 ? `、ドライブ+${pct(r.breakdown.drive)}を含む` : ''})</small></th><td>+{r.odGain.toFixed(2)}%</td></tr>
@@ -285,6 +288,16 @@ export default function Battle({ settings, onPartyChange }: Props) {
         {/* ── 編成 ── */}
         <section className="col" aria-label="編成">
           <h2>編成</h2>
+          <label>タクティクス{' '}
+            <select value={state.tactics?.t === 'transcend' ? `t:${state.tactics.element}` : state.tactics?.t === 'sync' ? `s:${state.tactics.unit}:${state.tactics.level}` : ''}
+              onChange={(e) => { const [t, v, lv] = e.target.value.split(':'); commit(setTactics(state, t === 't' ? { t: 'transcend', element: v } : t === 's' ? { t: 'sync', unit: v, level: Number(lv) as 1 | 2 | 3 } : { t: 'none' })); }}>
+              <option value="">なし</option>
+              {['火', '氷', '雷', '光', '闇'].map((x) => <option key={x} value={`t:${x}`}>超越({x})</option>)}
+              {[...new Set(state.members.map((m) => m.unit).filter(Boolean))].flatMap((u) => [1, 2, 3].map((n) => <option key={`${u}${n}`} value={`s:${u}:${n}`}>シンクロ {u} Lv{n}</option>))}
+            </select>
+            {state.tactics && state.tactics.t !== 'none' && <small> ゲージ {Math.floor(state.gauge ?? 0)}%</small>}
+          </label>
+          <label><input type="checkbox" checked={!!state.enemy.strongBreak} onChange={(e) => commit({ ...state, enemy: { ...state.enemy, strongBreak: e.target.checked } })} />敵が強ブレイク</label>
           {slots.map((m, i) => (
             <div key={m?.id ?? `empty${i}`}>
               {i === 0 && <h3 className="row-title">前衛(左から順に行動する・被弾する)</h3>}
@@ -326,6 +339,11 @@ export default function Battle({ settings, onPartyChange }: Props) {
                       <button aria-label={`${m.name}のSPを1増やす`} onClick={() => edit((s) => { const t = s.members.find((x) => x.id === m.id)!; t.sp = Math.min(t.spCap, t.sp + 1); })}>＋</button>
                     </span>
                     {m.element && <span className="badge">{m.element}属性</span>}
+                    <span className="k" title="1レベルごとにスキル攻撃力+5%(最大Lv10で+50%)">士気</span><b>{m.morale}</b>
+                    <span className="stepper">
+                      <button aria-label={`${m.name}の士気を1減らす`} onClick={() => edit((s) => { const t = s.members.find((x) => x.id === m.id)!; t.morale = Math.max(0, t.morale - 1); })}>−</button>
+                      <button aria-label={`${m.name}の士気を1増やす`} onClick={() => edit((s) => { const t = s.members.find((x) => x.id === m.id)!; t.morale = Math.min(10, t.morale + 1); })}>＋</button>
+                    </span>
                   </div>
                   <p className="stat-line">
                     {STAT_SHORT.map(([k, label]) => <span key={k}>{label}<b>{m.stats[k]}</b></span>)}
@@ -354,6 +372,19 @@ export default function Battle({ settings, onPartyChange }: Props) {
         {/* ── 行動・結果 ── */}
         <section className="col center" aria-label="行動と結果">
           <h2>行動 <small className="turn-hint">{state.od.active ? `OD${state.od.level}の追加行動(残り${state.od.actionsLeft}) — 敵は行動せず、ターンも進みません` : `ターン${state.turn}`}</small></h2>
+          {state.members.map((m) => {
+            const t = (Object.keys(MODE_OWNER) as (keyof typeof MODE_OWNER)[]).find((k) => MODE_OWNER[k] === m.character);
+            const run = (el?: string) => { try { commit(activateMode(state, m.id, t!, el)); } catch (e) { setError((e as Error).message); } };
+            if (!t && !m.ep && !m.stun) return null;
+            return (
+              <div key={m.id}>
+                {m.name}{m.ep !== undefined && ` EP${m.ep}`}{m.mode && ` [${{ kishin: '鬼神', botsunyu: '没入', kamui: '神威' }[m.mode.t]}${m.mode.turns ? ` 残${m.mode.turns}` : ''}]`}{m.stun ? ' 行動不能' : ''}{' '}
+                {t === 'kishin' && <button onClick={() => run()}>鬼神化</button>}
+                {t === 'botsunyu' && ['雷', '光', '闇'].map((el) => <button key={el} onClick={() => run(el)}>没入({el})</button>)}
+                {t === 'kamui' && <><label>トークン<input type="number" min={0} max={10} value={m.tokens ?? 0} onChange={(e) => commit({ ...state, members: state.members.map((x) => (x.id === m.id ? { ...x, tokens: Number(e.target.value) } : x)) })} /></label><button onClick={() => run()}>神威化</button></>}
+              </div>
+            );
+          })}
 
           <div className="card">
             <h3>1. 行動を選ぶ(前衛の全員)</h3>
