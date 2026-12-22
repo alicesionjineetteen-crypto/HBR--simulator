@@ -19,3 +19,12 @@ console.log('team state tests passed');
 const { useSkill } = await import('../src/engine/battle.ts');
 const u = useSkill(startTurn(startBattle(createBattle({ members: ['a', 'b'].map((id) => createMember({ id, name: id, stats, sp: 20 })), enemy: createEnemy({ name: 'e', stat: 500, dp: 1, hp: 1 }) }))), { casterId: 'a', skill: '魔王の御前', allyTargetId: 'b' }, loadCatalog(true)).state;
 assert.equal(u.members[1].shimobe, true);
+
+// 山脇と豊後の+100%は別々に発動し、それぞれ出撃中1回
+const od = give('ターン開始時に味方全体が山脇様のしもべ状態のとき、オーバードライブゲージ+100%');
+const six = Array.from({ length: 6 }, (_, i) => createMember({ id: `s${i}`, name: `s${i}`, stats, shimobe: true }));
+six[0].abilities = od.map((e) => ({ ...e, id: 'yamawaki' }));
+six[1].abilities = od.map((e) => ({ ...e, id: 'bungo' }));
+const first = startTurn(createBattle({ members: six, enemy: createEnemy({ name: 'e', stat: 500, dp: 1, hp: 1 }) }));
+assert.equal(first.od.gauge, 200);
+assert.equal(startTurn({ ...first, turnStarted: false }).od.gauge, 200);

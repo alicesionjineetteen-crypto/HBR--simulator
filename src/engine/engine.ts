@@ -196,6 +196,7 @@ export const enhanceEffect = (value: number, enhance: number) => value * (1 + en
 
 export interface Effect {
   onUse?: boolean; // 攻撃スキルで消費する回数制バフ
+  solo?: boolean; // 単独発動: 同じ種類の中で最も高い1つだけが働く
   id: string;
   icon: string; // 同一アイコン判定用キー
   value: number;
@@ -227,6 +228,9 @@ export const ICON_RULES: Record<string, StackRule> = {
   debuffEnhance: { maxActive: 1, overwrite: false },
 };
 
+/** 単独発動が混ざっていれば最も高い1つ、無ければ合計 */
+const sumOrSolo = (es: Effect[]) => (es.some((e) => e.solo) ? Math.max(...es.map((e) => e.value)) : es.reduce((a, e) => a + e.value, 0));
+
 export class EffectPool {
   private active: Effect[] = [];
   private reserved: Effect[] = [];
@@ -241,7 +245,8 @@ export class EffectPool {
 
   add(e: Effect): void {
     const r = this.rule(e.icon);
-    const same = this.active.filter((x) => x.icon === e.icon);
+    if (e.solo && !r.overwrite) { this.active.push(e); return; } // 単独発動は2枠の制限に数えない
+    const same = this.active.filter((x) => x.icon === e.icon && !x.solo);
     if (r.overwrite) {
       if (same.length === 0) this.active.push(e);
       else if (e.value >= same[0].value) this.active = this.active.filter((x) => x.icon !== e.icon).concat(e);
@@ -253,7 +258,15 @@ export class EffectPool {
 
   /** 攻撃スキル使用で、回数制バフ(適用中の最大2つ/種類)を消費し、予約を繰り上げる */
   consume(keys: (string | null | undefined)[], icon?: string): void {
-    this.active = this.active.filter((e) => !(e.onUse && (!icon || e.icon === icon) && (!e.element || keys.includes(e.element))));
+    const fits = this.active.filter((e) => (!icon || e.icon === icon) && (!e.element || keys.includes(e.element)));
+    const used = new Set<Effect>();
+    for (const name of new Set(fits.map((e) => e.icon))) {
+      const same = fits.filter((e) => e.icon === name);
+      // 単独発動があるときは、働いた(最も高い)1つだけを消費する
+      const applied = same.some((e) => e.solo) ? [same.reduce((a, b) => (b.value > a.value ? b : a))] : same;
+      applied.forEach((e) => { if (e.onUse) used.add(e); });
+    }
+    this.active = this.active.filter((e) => !used.has(e));
     this.refill();
   }
 
@@ -269,7 +282,7 @@ export class EffectPool {
     const icons = new Set(this.reserved.map((e) => e.icon));
     for (const icon of icons) {
       const r = this.rule(icon);
-      while (this.active.filter((x) => x.icon === icon).length < r.maxActive) {
+      while (this.active.filter((x) => x.icon === icon && !x.solo).length < r.maxActive) {
         const cands = this.reserved.filter((x) => x.icon === icon).sort((a, b) => b.value - a.value);
         if (!cands.length) break;
         this.reserved = this.reserved.filter((x) => x !== cands[0]);
@@ -280,7 +293,7 @@ export class EffectPool {
 
   /** 同一アイコンは加算(白枠の基本ルール) */
   total(icon: string): number {
-    return this.active.filter((e) => e.icon === icon).reduce((a, e) => a + e.value, 0);
+    return sumOrSolo(this.active.filter((e) => e.icon === icon));
   }
 
   list(): { active: Effect[]; reserved: Effect[] } {
@@ -289,7 +302,16 @@ export class EffectPool {
 
   /** 同一アイコンの合計。属性限定の効果は、keys のどれかに一致するときだけ数える */
   totalFor(icon: string, ...keys: (string | null | undefined)[]): number {
-    return this.active.filter((e) => e.icon === icon && (!e.element || keys.includes(e.element))).reduce((a, e) => a + e.value, 0);
+    return sumOrSolo(this.active.filter((e) => e.icon === icon && (!e.element || keys.includes(e.element))));
+  }
+
+  /** 連撃の種類ごとの合計。単独発動があるときは、全種類を通して最も高い1つだけ */
+  combos(): Record<'comboXL' | 'comboL' | 'comboM' | 'comboS', number> {
+    const out = { comboXL: 0, comboL: 0, comboM: 0, comboS: 0 };
+    const es = this.active.filter((e) => e.icon in out);
+    const best = es.some((e) => e.solo) ? [es.reduce((a, b) => (b.value > a.value ? b : a))] : es;
+    best.forEach((e) => { out[e.icon as keyof typeof out] += e.value; });
+    return out;
   }
 
   /** values の属性限定版(属性指定のない効果は常に含む) */

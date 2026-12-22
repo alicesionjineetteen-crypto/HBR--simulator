@@ -35,6 +35,10 @@ import {
 import type { DESTRUCTION_FACTOR, EffectKind, Equipment, OdState } from './engine.ts';
 import { baseSkillName } from './abilities.ts';
 import { sealOf } from './stateRules.ts';
+import { moodLevel, scale } from './scaling.ts';
+import { scopeOf } from './targets.ts';
+import type { Scope } from './targets.ts';
+import { durationOf, isSolo } from './solo.ts';
 import { record } from './record.ts';
 import type { ActionRecord } from './record.ts';
 import { MOTIVATION, SHIMOBE_WEAK_BONUS } from './states.ts';
@@ -56,6 +60,7 @@ export interface Stats {
 
 export interface SkillRec {
   orb?: OrbEffect; // オーブスキル
+  scaling?: 'marine' | 'mega'; // 状況で性能が変わる
   allyPick?: boolean; // 味方単体を選ぶ
   epCost?: number;
   epGain?: number;
@@ -111,6 +116,8 @@ export interface Grant {
   element?: string; // 属性限定のバフ(その属性のスキルにだけ効く)
   fixed?: boolean; // 能力値に依存しない固定値(クリティカル威力・属性フィールドなど)
   onUse?: boolean; // 攻撃で消費する1回バフ
+  solo?: boolean; // 単独発動
+  keep?: boolean; // 攻撃しても消費せずターンで切れる
   turns?: number; // 持続ターン固定
   critBuff?: boolean; // クリティカル確率バフ(宝珠 4% → 2%)
 }
@@ -118,6 +125,16 @@ export interface Grant {
 export interface Catalog {
   skills: Map<string, SkillRec>;
   grants: Map<string, Grant[]>;
+}
+
+/** 効果文の対象を編成に当てはめる。単体で味方の指定が無ければ本人 */
+function targetsOf(s: BattleState, m: Member, scope: Scope | undefined, allyId?: string): string[] {
+  const i = (x: Member) => s.members.indexOf(x);
+  const pick: Record<Scope, (x: Member) => boolean> = {
+    self: (x) => x === m, all: () => true, others: (x) => x !== m, front: (x) => i(x) < FRONT_SIZE, back: (x) => i(x) >= FRONT_SIZE,
+    selfFront: (x) => x === m || i(x) < FRONT_SIZE, single: (x) => x.id === (allyId ?? m.id),
+  };
+  return s.members.filter(pick[scope ?? 'self']).map((x) => x.id);
 }
 
 /** 本体のアビリティ+サポート枠の共鳴アビリティ */
@@ -172,6 +189,7 @@ export interface Member {
   ogya?: number; // オギャり状態の残りターン
   shimobe?: boolean;
   motivation?: keyof typeof MOTIVATION;
+  turnMotivation?: keyof typeof MOTIVATION; // ターン開始時のやる気
   omen?: 'normal' | 'strong';
   orb?: { defBoost?: boolean; limiter?: boolean }; // パッシブのオーブスキル
   shadow?: number; // 影分身の残り回数(重複しない)
@@ -440,7 +458,8 @@ function condOk(s: BattleState, m: Member, c: Cond, spNow: number = m.sp): boole
   if (c.front && idx >= FRONT_SIZE) return false;
   if (c.back && idx < FRONT_SIZE) return false;
   if (c.od && !s.od.active) return false;
-  if (c.allShimobe && !s.members.every(isShimobe)) return false;
+  if (c.goodMood && moodLevel(m.motivation) < 3) return false;
+  if (c.allShimobe && s.members.filter(isShimobe).length < 6) return false; // しもべ6人
   if (c.dpHalf && m.dp < m.maxDp * 0.5) return false;
   if (c.chance && s.config.chanceMode === 'never') return false;
   if (c.spAtLeast !== undefined && spNow < c.spAtLeast) return false;
@@ -517,11 +536,11 @@ function fire(
       s.od.gauge = Math.min(300, s.od.gauge + fx.amount);
       notes.push(`${who}: ODゲージ+${fx.amount}%`);
     } else if (fx.kind === 'skillAtk' && fx.turns) {
-      owner.pool.add({ id: `${fx.id ?? fx.source}:${s.turn}`, icon: 'skillAtk', value: fx.amount, turns: fx.turns, source: fx.source });
+      owner.pool.add({ id: `${fx.id ?? fx.source}:${s.turn}`, icon: 'skillAtk', value: fx.amount, turns: fx.turns, source: fx.source, solo: isSolo(fx.source, 'skillAtk') });
       notes.push(`${who}: スキル攻撃力+${Math.round(fx.amount * 100)}%(${fx.turns}ターン)`);
     } else if (fx.kind === 'grantBuff') {
       const ts = buffTargets(s, owner, fx.target);
-      ts.forEach((t) => t.pool.add({ id: `${fx.id ?? fx.source}:${s.turn}`, icon: fx.icon, value: fx.amount, turns: fx.turns, source: fx.source, element: fx.element }));
+      ts.forEach((t) => t.pool.add({ id: `${fx.id ?? fx.source}:${s.turn}`, icon: fx.icon, value: fx.amount, turns: fx.turns, source: fx.source, element: fx.element, solo: isSolo(fx.source, fx.icon) }));
       notes.push(`${who}: ${fx.element ?? ''}${fx.icon}+${+(fx.amount * 100).toFixed(1)}%${fx.turns ? `(${fx.turns}ターン)` : '(永続)'}`);
     } else if (fx.kind === 'ep') {
       addEp(s, owner, fx.amount);
@@ -749,7 +768,8 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
   const mode = s.members.find((x) => x.id === a.casterId)?.mode;
   const rec = baseRec && mode?.t === 'botsunyu' && baseRec.hitWeights.length ? { ...baseRec, element: mode.element! } : baseRec;
   if (!rec) throw new Error(`skill not found: ${a.skill}`);
-  const baseSp = (rec.shadowHalfSp && m.shadow) || (rec.extraHalfSp && m.extra) ? Math.ceil(rec.sp / 2) : rec.sp;
+  const sc = scale(rec, { mood: m.motivation, turnMood: m.turnMotivation, shimobe: s.members.filter(isShimobe).length }, cat.grants.get(rec.name) ?? []);
+  const baseSp = rec.scaling ? sc.sp : (rec.shadowHalfSp && m.shadow) || (rec.extraHalfSp && m.extra) ? Math.ceil(rec.sp / 2) : rec.sp;
   const free = !!m.mode && !rec.epCost && !rec.tokenCost && !(m.mode.t === 'kishin' && rec.name.includes('トリニティ・ブレイジング'));
   const cost = free || rec.epCost || rec.tokenCost ? 0 : Math.max(0, baseSp - spCostReduction(s, m));
   if (m.stun) throw new Error(`${m.name}は行動不能です`);
@@ -807,7 +827,8 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
   const orb = a.orbEnhance ?? 0;
   const turns = a.turns ?? s.config.defaultTurns;
   const ON_USE = ['skillAtk', 'elemAtk', 'charge'];
-  const grants = cat.grants.get(a.skill) ?? [];
+  const CRIT = ['critRate', 'critPower', 'elemCritPower', 'shingan']; // 表記が無ければ1回で消費
+  const grants = sc.grants;
   const applied: SkillResult['grants'] = [];
 
   const ab = abilityBonuses(s, m, rec, spBefore);
@@ -826,11 +847,20 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
     }) + (g.icon === 'elemField' ? ab.effectBonus.elemField ?? 0 : 0); // フィールドの強化は効果値に直接加算する
     const e = {
       id: `${a.skill}:${g.icon}:${s.turn}`, icon: g.icon, value, source: a.skill, element: g.element,
-      turns: g.side === 'enemy' ? (a.turns === null ? null : (a.turns ?? rec.textTurns ?? 1) + ab.debuffTurns) : (g.onUse || ON_USE.includes(g.icon)) && a.turns === undefined ? null : g.turns ?? turns,
-      onUse: g.side !== 'enemy' && (g.onUse || ON_USE.includes(g.icon)) && a.turns === undefined,
+      turns: g.side === 'enemy' ? (a.turns === null ? null : (a.turns ?? rec.textTurns ?? 1) + ab.debuffTurns) : !g.keep && (g.onUse || ON_USE.includes(g.icon)) && a.turns === undefined ? null : g.turns ?? turns,
+      onUse: !g.keep && g.side !== 'enemy' && (g.onUse || ON_USE.includes(g.icon)) && a.turns === undefined,
     };
+    if (g.side !== 'enemy') {
+      if (g.solo || isSolo(rec.name, g.icon)) Object.assign(e, { solo: true });
+      // 効果文の持続を優先する。表記が無い攻撃・クリティカルのバフは、次の攻撃で消費する回数制
+      const d = a.turns === undefined && !g.keep && !g.onUse && g.turns === undefined ? durationOf(rec.name, g.icon) : false;
+      if (d !== false) {
+        if (d !== undefined) Object.assign(e, { turns: d, onUse: false });
+        else if (CRIT.includes(g.icon)) Object.assign(e, { turns: null, onUse: true });
+      }
+    }
     if (g.side === 'enemy') s.enemy.pool.add(e);
-    else for (const id of a.buffTargets ?? (rec.orb?.ally && a.allyTargetId ? [a.allyTargetId] : [m.id])) find(s.members, id, 'member').pool.add({ ...e });
+    else for (const id of a.buffTargets ?? (rec.orb ? [rec.orb.ally && a.allyTargetId ? a.allyTargetId : m.id] : targetsOf(s, m, scopeOf(rec.name, g.icon), a.allyTargetId))) find(s.members, id, 'member').pool.add({ ...e });
     applied.push({ icon: g.icon, value, side: g.side });
   };
 
@@ -845,7 +875,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
   let killed = false;
   const isAttack = rec.hitWeights.length > 0 && rec.weapon !== null && rec.element !== null && rec.target !== null;
   if (isAttack) {
-    const crit = !!a.crit;
+    const crit = !!a.crit || sc.floor > 0; // 貫通クリティカル
     const enemyStat = effectiveEnemyStat(s.enemy.stat, {
       crit,
       jinx: s.enemy.pool.total('jinx') > 0,
@@ -859,6 +889,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
     affinity = affinityMultiplier({
       weapon: s.enemy.affinity[rec.weapon!] ?? 1,
       element: s.enemy.affinity[rec.element!] ?? 1,
+      penetrationFloor: sc.floor || undefined,
       resistDown: s.enemy.pool.values('resistDown'),
       shortResistDown: s.enemy.pool.values('resistDownShort'),
     });
@@ -883,8 +914,10 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
     // 特殊攻撃は味方バフを受けない(以下の加算は special でないときだけ)
     const atkFrame = special ? 1 : 1
       + m.pool.total('skillAtk') + m.pool.totalFor('elemAtk', rec.element, rec.weapon) + m.pool.total('charge')
-      + m.pool.totalFor('elemField', rec.element, rec.weapon) + m.pool.total('shingan') + (m.mode?.t === 'kishin' ? 1.2 : 0) + tokenAtk + m.passiveAtk + equipAtk + ab.skillAtk
+      + m.pool.totalFor('elemField', rec.element, rec.weapon) + (m.mode?.t === 'kishin' ? Math.max(1.2, m.pool.total('shingan')) : m.pool.total('shingan')) /* 鬼神の心眼は単独発動 */ + tokenAtk + m.passiveAtk + equipAtk + ab.skillAtk
       + (transcended(s, m) ? TRANSCEND_BONUS.skillAtk : 0) + (m.mode?.t === 'kishin' ? 3 : 0) + (synced(s, m) ? 1.8 : 0) // ハイブースト+180%
+      + (s.members.some((o) => abilitiesOf(o).some((f) => f.kind === 'moodAtk')) ? Math.min(0.3, s.members.filter((x) => moodLevel(x.motivation) >= 3 && x.motivation).length * 0.1) : 0)
+      + (cost <= 8 ? abilitiesOf(m).reduce((n, f) => n + (f.kind === 'lowSpAtk' ? f.amount : 0), 0) : 0)
       + seal.skillDamage // 印Lv1(攻撃バフ枠への加算は仮定)
       + (m.ogya ? 0.3 : 0) // オギャり(攻撃バフ枠への加算は仮定)
       // しもべ(共鳴:忠義): 弱点を突くとダメージ+40%、心眼と加算
@@ -896,7 +929,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
 
     const ep = s.enemy.pool;
     const def = defenseDebuffFrame({
-      defDown: ep.values('defDown'), defDownPerm: ep.values('defDownPerm'),
+      defDown: [...ep.values('defDown'), ...s.members.flatMap((o) => abilitiesOf(o).flatMap((f) => (f.kind === 'enemyDef' && condOk(s, o, f.cond) ? [f.amount] : [])))], defDownPerm: ep.values('defDownPerm'),
       elemDefDown: ep.valuesFor('elemDefDown', rec.element), elemDefDownPerm: ep.valuesFor('elemDefDownPerm', rec.element),
       dpDefDown: [...ep.values('dpDefDown')], weak: ep.values('weak'), weakPerm: ep.values('weakPerm'),
     }, affinity > 1);
@@ -905,9 +938,10 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
     const kyoshin = mode?.t === 'botsunyu' && rec.name.includes('虚心');
     const dpSpecial = Number(/対DPダメージ\+(\d+)%/.exec(rec.note ?? '')?.[1] ?? 0) / 100 + (kyoshin ? 1 : 0);
     // 連撃: 種類(特大50%/大25%/中12%/小6%)ごとに追加ヒット数が決まる。種類不明の 'combo' は config.comboChunk で割る
+    const combos = m.pool.combos();
     const comboByType = {
-      comboXL: m.pool.total('comboXL') + (ab.combo.comboXL ?? 0), comboL: m.pool.total('comboL') + (ab.combo.comboL ?? 0),
-      comboM: m.pool.total('comboM') + (ab.combo.comboM ?? 0), comboS: m.pool.total('comboS') + (ab.combo.comboS ?? 0),
+      comboXL: combos.comboXL + (ab.combo.comboXL ?? 0), comboL: combos.comboL + (ab.combo.comboL ?? 0) + sc.comboL,
+      comboM: combos.comboM + (ab.combo.comboM ?? 0), comboS: combos.comboS + (ab.combo.comboS ?? 0),
     };
     const chunks = comboHitWeights(comboByType);
     for (let left = m.pool.total('combo'); left > 1e-9; left -= s.config.comboChunk) chunks.push(Math.min(s.config.comboChunk, left));
@@ -1044,6 +1078,7 @@ export function startTurn(prev: BattleState): BattleState {
   if (prev.turnStarted) throw new Error('このターンはすでに開始しています');
   const s = cloneState(prev);
   s.turnStarted = true;
+  s.members.forEach((m) => { m.turnMotivation = m.motivation; });
   if (!s.od.active) {
     s.members.forEach((m, i) => giveSp(m, i < FRONT_SIZE ? s.config.spPerTurn + m.spRegenBonus + sealOf(s.members, s.seals, m.element).frontSpPerTurn : s.config.spPerTurnBack));
     const notes: string[] = [];

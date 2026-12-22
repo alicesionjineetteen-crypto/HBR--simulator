@@ -6,6 +6,7 @@ import {
 } from '../engine/battle.ts';
 import { resonanceEffects, resonanceList, spToOd, attackUsesBonus } from '../engine/resonance.ts';
 import { MOTIVATION } from '../engine/states.ts';
+import { scopeOf } from '../engine/targets.ts';
 import Records from './Records.tsx';
 import { resonanceMatch } from '../resonanceMatch.ts';
 import { MODE_OWNER, activateMode, deactivateMode, setTactics } from '../engine/battle.ts';
@@ -207,7 +208,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
   }, [query, onlyUser, caster?.character, casterIdx]);
   const picked = catalog.skills.get(skillName);
   const odMax = maxOdLevel(state.od.gauge);
-  const needsAlly = !!picked?.orb?.ally || !!picked?.allyPick || /ごきげんダンス/.test(picked?.name ?? '') || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
+  const needsAlly = !!(picked && !picked.orb && catalog.grants.get(picked.name)?.some((g) => g.side !== 'enemy' && scopeOf(picked.name, g.icon) === 'single')) || !!picked?.orb?.ally || !!picked?.allyPick || /ごきげんダンス/.test(picked?.name ?? '') || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
 
   // ── 行動の予定 ──
   const nextUnplanned = (afterId: string) => {

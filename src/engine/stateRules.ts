@@ -14,6 +14,10 @@ export function parseStateText(text: string): AbilityEffect[] | null {
   if (/^ターン開始時、山脇様のしもべ状態の味方のSP\+1$/.test(t)) return fx({ trigger: 'turnStart', kind: 'stateSp', state: 'shimobe' });
   if (/^ターン開始時、やる気が絶好調の味方のSP\+1$/.test(t)) return fx({ trigger: 'turnStart', kind: 'stateSp', state: 'motivation' });
   if (/^ターン開始時に味方全体が山脇様のしもべ状態のとき、オーバードライブゲージ\+100%$/.test(t)) return fx({ trigger: 'turnStart', kind: 'od', amount: 100, cond: { allShimobe: true }, limit: 1 });
+  if (/^ターン開始時、自身のやる気が好調以上のとき自身のSP\+1$/.test(t)) return fx({ trigger: 'turnStart', cond: { goodMood: true }, kind: 'sp', target: { t: 'self' }, amount: 1 });
+  if (/^行動開始時、好調以上の味方の数に応じて味方のスキル攻撃力上昇/.test(t)) return fx({ trigger: 'passive', kind: 'moodAtk' });
+  if (/^行動開始時、前衛にいると敵の防御力を10%下げる$/.test(t)) return fx({ trigger: 'passive', cond: { front: true }, kind: 'enemyDef', amount: 0.1 });
+  if (/^消費SP8以下のスキル使用時、自身のスキル攻撃力\+100%$/.test(t)) return fx({ trigger: 'passive', kind: 'lowSpAtk', amount: 1 });
   return null;
 }
 

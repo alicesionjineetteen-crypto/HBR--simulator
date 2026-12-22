@@ -21,6 +21,7 @@ export type Trigger =
   | 'cast'; // スキルを使ったとき(スキル本文の効果)
 
 export interface Cond {
+  goodMood?: boolean; // やる気が好調以上
   allShimobe?: boolean; // 味方全体がしもべ状態
   dpHalf?: boolean; // DPが50%以上
   epAtLeast?: number;
@@ -79,6 +80,9 @@ export type AbilityEffect = { trigger: Trigger; cond: Cond; ambiguous?: boolean;
   | { kind: 'gear' } // ギアスロット: 他の味方のDP-3%、自身のEP+2
   | { kind: 'shadow'; count: number } // 自身に影分身
   | { kind: 'giveState'; state: 'shimobe' | 'motivation' | 'omen' | 'seal'; element?: string }
+  | { kind: 'moodAtk' } // 好調以上の味方1人につきスキル攻撃力+10%(最大30%)
+  | { kind: 'enemyDef'; amount: number } // 敵の防御力を下げる
+  | { kind: 'lowSpAtk'; amount: number } // 消費SP8以下のスキルの攻撃力
   | { kind: 'stateSp'; state: 'shimobe' | 'motivation' } // 該当する状態の味方のSP+1
 );
 
