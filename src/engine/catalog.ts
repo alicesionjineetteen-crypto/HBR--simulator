@@ -3,6 +3,8 @@
  * 値の単位: JSONは%の数値(65)、Grantは小数(0.65)。
  */
 import type { Catalog, Grant, SkillRec } from './battle.ts';
+import { applyConfirmed } from './confirmed.ts';
+import { addOrbSkills } from './orbs.ts';
 import { baseSkillName, isSkillKind } from './abilities.ts';
 import type { AbilityEntry } from './abilities.ts';
 
@@ -119,6 +121,7 @@ export function buildCatalog(d: RawData): Catalog {
       name, weapon: null, element: null, target: null, hits: 0, sp, spEquiv: sp, note: null, hitWeights: [], spDerived: true,
     });
   }
+  addOrbSkills({ skills, grants });
   return { skills, grants };
 }
 
@@ -160,6 +163,12 @@ export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
     const epCost = Number(/^EP[:：](\d+)/.exec(String(e.row.sp ?? '').normalize('NFKC'))?.[1]) || undefined;
     const epGain = Number(/自身のEPを(\d+)上昇/.exec(text)?.[1]) || undefined;
     Object.assign(extra, epCost ? { epCost } : {}, epGain ? { epGain } : {});
+    const extraTurn = /自身に追加ターン/.test(text) ? 'self' : /前衛の味方に追加ターン/.test(text) ? 'front' : /味方単体.*追加ターン/.test(text) ? 'ally' : undefined;
+    const tokenCost = Number(/^消費トークン[:：](\d+)/.exec(String(e.row.sp ?? '').normalize('NFKC'))?.[1]) || undefined;
+    if (/追加ターン中は.*使用回数を消費しない/.test(text)) Object.assign(extra, { extraFreeUse: true });
+    if (/追加ターン中は対HP\+(\d+)%/.test(text)) Object.assign(extra, { extraHpSpecial: Number(/追加ターン中は対HP\+(\d+)%/.exec(text)![1]) / 100 });
+    if (tokenCost) Object.assign(extra, { tokenCost });
+    if (extraTurn) Object.assign(extra, { extraTurn, extraNoChain: /追加ターン中を除く/.test(text) || undefined, extraHalfSp: /追加ターン中は消費SP半減/.test(text) || undefined });
     const hits = byKey.get(`${e.row.character}|${baseSkillName(e.row.name)}`) ?? [];
     if (hits.length) {
       for (const r of hits) {
@@ -172,7 +181,7 @@ export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
         // 閾値から逆算した推定の消費SPは、資料に消費SPがあれば置き換える
         if (r.spDerived && /^\d/.test(String(e.row.sp ?? '').normalize('NFKC'))) { r.sp = sp; r.spEquiv = sp; r.spDerived = false; }
       }
-    } else if (fx.length || shadow || utahimeTurns || epCost || epGain) {
+    } else if (fx.length || shadow || utahimeTurns || epCost || epGain || tokenCost || extraTurn) {
       cat.skills.set(e.row.name, {
         name: e.row.name, weapon: null, element: null, target: null, hits: 0, sp, spEquiv: sp, note: text.slice(0, 60),
         hitWeights: [], user: e.row.character, kind: null, effects: fx, minSp, usesMax, allowBack: /追撃でのみ発動可能/.test(text) || undefined, ...extra,
@@ -213,4 +222,5 @@ export function attachSaTexts(cat: Catalog, entries: AbilityEntry[]): void {
       if (!r.user && hit.users.size === 1) r.user = [...hit.users][0];
     }
   }
+  applyConfirmed(cat);
 }

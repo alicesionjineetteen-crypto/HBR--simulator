@@ -431,7 +431,7 @@ console.log('shadow tests passed');
   s.members[0].character = '手塚咲';
   let k = activateMode(s, 'a', 'kishin');
   assert.equal(k.od.gauge, s.od.gauge + 15);
-  near(atk(k) - atk(s), 3);
+  near(atk(k) - atk(s), 4.2); // 鬼道+300% と 心眼+120%(計算機の心眼表)
   k = endTurn(endTurn(endTurn(k)));
   assert.equal(k.members[0].mode, undefined);
   assert.equal(k.members[0].stun, 1);
@@ -442,3 +442,55 @@ console.log('shadow tests passed');
   assert.equal(b.members[0].ep, 7);
 }
 console.log('mode tests passed');
+
+// サバイブストラテジー: SP20以上で自身-3、味方+1
+{
+  const s = party({ a: ['ターン開始時自身のSPが20以上のとき、自身のSP-3。自身を除く味方全体のSP+1(SP99まで上限突破可)'] }, { sp: 20 });
+  const plain = startTurn(cloneState(party({}, { sp: 20 })));
+  const t = startTurn(cloneState(s));
+  assert.equal(t.members[1].sp, plain.members[1].sp + 1);
+  assert.equal(t.members[0].sp, plain.members[0].sp - 3);
+}
+console.log('survive tests passed');
+
+// 追加ターン: 自身に付与でき、追加ターン中は連鎖しない。神獣の鼓動は出撃中5回まで
+{
+  const s = party({ a: ['自身が追加ターン開始時、自身のSP+2、士気レベル+2、トークン+2(出撃中5回)'] }, { sp: 20 });
+  const base = cat.skills.get(SKILL)!;
+  const c = { ...cat, skills: new Map([[SKILL, { ...base, extraTurn: 'self' as const, extraNoChain: true }]]) };
+  const r1 = useSkill(cloneState(s), { casterId: 'a', skill: SKILL }, c).state;
+  assert.equal(r1.members[0].acted, false);
+  assert.equal(r1.members[0].extra, true);
+  assert.equal(r1.members[0].tokens, 2);
+  r1.members[0].sp = 20;
+  const r2 = useSkill(r1, { casterId: 'a', skill: SKILL }, c).state;
+  assert.equal(r2.members[0].acted, true); // 追加ターン中は追加ターンが発生しない
+}
+// 気魄: トークン1つにつき+10%(トークン10で+100%)
+{
+  const s = party({ a: ['行動開始時、自身のトークン1つにつき自身のスキル攻撃時の破壊率上昇量&スキル攻撃力+10%'] }, { sp: 20 });
+  const a0 = atk(s);
+  s.members[0].tokens = 10;
+  near(atk(s) - a0, 1);
+}
+console.log('extra turn tests passed');
+
+// 味方単体への追加ターン: 未行動の相手には、その人の行動のあとに発生する
+{
+  const s = party({ b: ['自身が追加ターン開始時、自身のSP+2'] }, { sp: 20 });
+  const base = cat.skills.get(SKILL)!;
+  const c = { ...cat, skills: new Map([[SKILL, { ...base, extraTurn: 'ally' as const }]]) };
+  const r1 = useSkill(cloneState(s), { casterId: 'a', skill: SKILL, allyTargetId: 'b' }, c).state;
+  assert.equal(r1.members[1].extraQ, 1);
+  assert.equal(r1.members[1].extra, undefined);
+  const r2 = useSkill(r1, { casterId: 'b', skill: SKILL }, c).state; // bの通常の行動
+  assert.equal(r2.members[1].extra, true);
+  assert.equal(r2.members[1].acted, false);
+}
+// 手塚咲の飛翔、佐月マリのアフターサービスの文を解釈できる
+{
+  const e = (t: string) => parseEffectText(t).effects[0];
+  assert.equal(e('自身が追加ターン開始時、自身のSP+2').kind, 'extraStart');
+  assert.equal(e('自身が追加ターン開始時、自身以外の味方のSP+2').kind, 'extraSpOthers');
+}
+console.log('extra ally tests passed');

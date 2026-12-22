@@ -34,6 +34,9 @@ import {
 } from './engine.ts';
 import type { DESTRUCTION_FACTOR, EffectKind, Equipment, OdState } from './engine.ts';
 import { baseSkillName } from './abilities.ts';
+import { attackUsesBonus, resonanceEffects, spToOd } from './resonance.ts';
+import type { Resonance } from './resonance.ts';
+import type { OrbEffect } from './orbs.ts';
 import type { AbilityEffect, Cond, SpTarget } from './abilities.ts';
 
 // ───────────────────────── データ型 ─────────────────────────
@@ -48,8 +51,15 @@ export interface Stats {
 }
 
 export interface SkillRec {
+  orb?: OrbEffect; // オーブスキル
   epCost?: number;
   epGain?: number;
+  extraTurn?: 'self' | 'front' | 'ally';
+  tokenCost?: number;
+  extraFreeUse?: boolean; // 追加ターン中は使用回数を消費しない
+  extraHpSpecial?: number; // 追加ターン中の対HP特効
+  extraNoChain?: boolean; // 追加ターン中を除く
+  extraHalfSp?: boolean;
   shadow?: number; // 使うと自身に影分身(回数)
   utahimeTurns?: number; // 使うと味方全体に歌姫の加護
   shadowHalfSp?: boolean; // 影分身中は消費SP半減
@@ -95,6 +105,8 @@ export interface Grant {
   sp?: number; // デバフ表に載っているSP相当
   element?: string; // 属性限定のバフ(その属性のスキルにだけ効く)
   fixed?: boolean; // 能力値に依存しない固定値(クリティカル威力・属性フィールドなど)
+  onUse?: boolean; // 攻撃で消費する1回バフ
+  turns?: number; // 持続ターン固定
   critBuff?: boolean; // クリティカル確率バフ(宝珠 4% → 2%)
 }
 
@@ -102,6 +114,9 @@ export interface Catalog {
   skills: Map<string, SkillRec>;
   grants: Map<string, Grant[]>;
 }
+
+/** 本体のアビリティ+サポート枠の共鳴アビリティ */
+const abilitiesOf = (m: Member): AbilityEffect[] => (m.resonance ? [...m.abilities, ...resonanceEffects(m.resonance)] : m.abilities);
 
 /** 前衛の人数。members の先頭からこの人数が前衛(1ターンに各1行動し、被弾する)、残りが後衛 */
 export const FRONT_SIZE = 3;
@@ -142,7 +157,13 @@ export interface Member {
   kishinUses?: number;
   stun?: number; // 行動不能の残りターン
   ep?: number;
+  extraQ?: number; // まだ行動していない間に付与された追加ターン(行動後に発生)
+  extra?: boolean; // 追加ターン中
+  extraUses?: number; // 神獣の鼓動の発動回数
   tokens?: number; // トークンは手入力
+  resonance?: Resonance; // サポート枠の共鳴アビリティ
+  ogya?: number; // オギャり状態の残りターン
+  orb?: { defBoost?: boolean; limiter?: boolean }; // パッシブのオーブスキル
   shadow?: number; // 影分身の残り回数(重複しない)
   utahime?: number; // 歌姫の加護の残りターン
   /** 部隊(31E など)。「○部隊の全能力+N」などの対象判定に使う */
@@ -298,7 +319,7 @@ export function debuffStat(s: Stats, icon: string): number {
 
 const ENHANCE_BUFF_ICONS = new Set(['skillAtk', 'elemAtk', 'charge']);
 const DEBUFF_ICONS = new Set([
-  'defDown', 'defDownPerm', 'elemDefDown', 'elemDefDownPerm', 'dpDefDown', 'weak', 'weakPerm', 'resistDown', 'resistDownShort',
+  'defDown', 'defDownPerm', 'elemDefDown', 'elemDefDownPerm', 'dpDefDown', 'weak', 'weakPerm', 'resistDown', 'resistDownShort', 'atkDown',
 ]);
 
 // ───────────────────────── 付与効果の計算 ─────────────────────────
@@ -406,6 +427,7 @@ function condOk(s: BattleState, m: Member, c: Cond, spNow: number = m.sp): boole
   if (c.front && idx >= FRONT_SIZE) return false;
   if (c.back && idx < FRONT_SIZE) return false;
   if (c.od && !s.od.active) return false;
+  if (c.dpHalf && m.dp < m.maxDp * 0.5) return false;
   if (c.chance && s.config.chanceMode === 'never') return false;
   if (c.spAtLeast !== undefined && spNow < c.spAtLeast) return false;
   if (c.utahime && !m.utahime) return false;
@@ -476,6 +498,23 @@ function fire(
     } else if (fx.kind === 'ep') {
       addEp(s, owner, fx.amount);
       notes.push(`${who}: EP+${fx.amount}(${owner.ep})`);
+    } else if (fx.kind === 'extraSpOthers') {
+      s.members.forEach((x) => { if (x !== owner) x.sp = Math.min(99, x.sp + fx.amount); });
+      notes.push(`${who}: 追加ターン開始 味方のSP+${fx.amount}`);
+    } else if (fx.kind === 'extraStart') {
+      if ((owner.extraUses ?? 0) < fx.limit) {
+        owner.extraUses = (owner.extraUses ?? 0) + 1;
+        owner.sp = Math.min(99, owner.sp + fx.sp);
+        owner.morale = Math.min(10, owner.morale + fx.morale);
+        owner.tokens = Math.min(10, (owner.tokens ?? 0) + fx.tokens);
+        notes.push(`${who}: 追加ターン開始 SP+${fx.sp} 士気+${fx.morale} トークン+${fx.tokens}`);
+      }
+    } else if (fx.kind === 'survive') {
+      if (owner.sp >= 20) {
+        owner.sp -= 3;
+        s.members.forEach((x) => { if (x !== owner) x.sp = Math.min(99, x.sp + 1); }); // 上限突破: SP99まで
+        notes.push(`${who}: サバイブストラテジー SP-3 / 味方SP+1`);
+      }
     } else if (fx.kind === 'gear') {
       s.members.forEach((x) => { if (x !== owner) x.dp = Math.max(0, x.dp - Math.round(x.maxDp * 0.03)); });
       addEp(s, owner, 2);
@@ -510,7 +549,7 @@ function abilityBonuses(s: BattleState, caster: Member, rec: SkillRec, spNow: nu
   const effectBonus: Record<string, number> = {};
   const casterIdx = s.members.indexOf(caster);
   for (const owner of s.members) {
-    for (const fx of owner.abilities) {
+    for (const fx of abilitiesOf(owner)) {
       if (fx.trigger !== 'passive' && fx.trigger !== 'actionStart' && fx.trigger !== 'odStart') continue;
       if (!condOk(s, owner, fx.cond, owner === caster ? spNow : owner.sp)) continue;
       const mine = owner === caster;
@@ -565,13 +604,19 @@ function gainTactics(s: BattleState, m: Member, action: { normal?: boolean; hits
 }
 
 function addEp(s: BattleState, m: Member, n: number) {
-  const cap = s.od.active ? Math.max(10, ...m.abilities.map((f) => (f.kind === 'epCapOd' ? f.amount : 0))) : 10;
+  const cap = s.od.active ? Math.max(10, ...abilitiesOf(m).map((f) => (f.kind === 'epCapOd' ? f.amount : 0))) : 10;
   m.ep = Math.max(m.ep ?? 0, Math.min(cap, (m.ep ?? 0) + n));
 }
 
 export const MODE_OWNER = { kishin: '手塚咲', botsunyu: '成瀬ヒカリ', kamui: '月城最中' } as const;
 
 /** 鬼神化・没入・神威化(前衛のみ) */
+export function deactivateMode(prev: BattleState, memberId: string): BattleState {
+  const s = cloneState(prev);
+  find(s.members, memberId, 'member').mode = undefined;
+  return s;
+}
+
 export function activateMode(prev: BattleState, memberId: string, t: keyof typeof MODE_OWNER, element?: string): BattleState {
   const s = cloneState(prev);
   const i = s.members.findIndex((x) => x.id === memberId);
@@ -600,7 +645,7 @@ export function activateMode(prev: BattleState, memberId: string, t: keyof typeo
 export function spCostReduction(s: BattleState, caster: Member): number {
   let red = 0;
   for (const owner of s.members) {
-    for (const fx of owner.abilities) {
+    for (const fx of abilitiesOf(owner)) {
       if (fx.kind !== 'spCost' || fx.trigger !== 'passive' || !condOk(s, owner, fx.cond)) continue;
       if (spTargets(s, owner, fx.target).includes(caster)) red += fx.amount;
     }
@@ -612,7 +657,7 @@ export function spCostReduction(s: BattleState, caster: Member): number {
 export function statBonus(s: BattleState, m: Member): number {
   let add = 0;
   for (const owner of s.members) {
-    for (const fx of owner.abilities) {
+    for (const fx of abilitiesOf(owner)) {
       if (fx.kind !== 'statAll' || !condOk(s, owner, fx.cond)) continue;
       if (spTargets(s, owner, fx.target).includes(m)) add += fx.amount;
     }
@@ -623,7 +668,7 @@ export function statBonus(s: BattleState, m: Member): number {
 /** 味方全体のスキル使用回数上限の加算 */
 function usesBonusOf(s: BattleState): number {
   let n = 0;
-  for (const owner of s.members) for (const fx of owner.abilities) if (fx.kind === 'usesBonus' && condOk(s, owner, fx.cond)) n += fx.amount;
+  for (const owner of s.members) for (const fx of abilitiesOf(owner)) if (fx.kind === 'usesBonus' && condOk(s, owner, fx.cond)) n += fx.amount;
   return n;
 }
 
@@ -634,7 +679,11 @@ export function startBattle(prev: BattleState): BattleState {
   s.started = true;
   const notes: string[] = [];
   for (const m of s.members) {
-    notes.push(...fire(s, m, m.abilities, 'battleStart'), ...fire(s, m, m.abilities, 'firstBattle'));
+    notes.push(...fire(s, m, abilitiesOf(m), 'battleStart'), ...fire(s, m, abilitiesOf(m), 'firstBattle'));
+  }
+  if (s.members.slice(0, FRONT_SIZE).some((m) => m.character === '蔵里見')) {
+    for (const m of s.members) m.pool.add({ id: '稲穂フィールド', icon: 'elemField', value: 0.55, turns: null, source: '稲穂フィールド' });
+    notes.push('稲穂フィールド展開');
   }
   s.log.push(`バトル開始${notes.length ? ': ' + notes.join(' / ') : '(発動するアビリティなし)'}`);
   return s;
@@ -647,15 +696,16 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   const mode = s.members.find((x) => x.id === a.casterId)?.mode;
   const rec = baseRec && mode?.t === 'botsunyu' && baseRec.hitWeights.length ? { ...baseRec, element: mode.element! } : baseRec;
   if (!rec) throw new Error(`skill not found: ${a.skill}`);
-  const baseSp = rec.shadowHalfSp && m.shadow ? Math.ceil(rec.sp / 2) : rec.sp;
-  const free = !!m.mode && !rec.epCost && !(m.mode.t === 'kishin' && rec.name.includes('トリニティ・ブレイジング'));
-  const cost = free || rec.epCost ? 0 : Math.max(0, baseSp - spCostReduction(s, m));
+  const baseSp = (rec.shadowHalfSp && m.shadow) || (rec.extraHalfSp && m.extra) ? Math.ceil(rec.sp / 2) : rec.sp;
+  const free = !!m.mode && !rec.epCost && !rec.tokenCost && !(m.mode.t === 'kishin' && rec.name.includes('トリニティ・ブレイジング'));
+  const cost = free || rec.epCost || rec.tokenCost ? 0 : Math.max(0, baseSp - spCostReduction(s, m));
   if (m.stun) throw new Error(`${m.name}は行動不能です`);
   if (m.mode?.t === 'kamui' && !rec.hitWeights.length) throw new Error('神威中は攻撃スキルのみ使えます');
+  if (rec.tokenCost && (m.tokens ?? 0) < rec.tokenCost) throw new Error(`${m.name}のトークン不足: ${m.tokens ?? 0} < ${rec.tokenCost}`);
   if (rec.epCost && (m.ep ?? 0) < rec.epCost) throw new Error(`${m.name}のEP不足: ${m.ep ?? 0} < ${rec.epCost}`); // 「消費SP-N」のアビリティ
-  const needSp = free || rec.epCost ? cost : rec.minSp ?? cost;
+  const needSp = free || rec.epCost || rec.tokenCost ? cost : rec.minSp ?? cost;
   if (m.sp < needSp) throw new Error(`${m.name}のSP不足: ${m.sp} < ${needSp}`);
-  const usesMax = rec.usesMax === undefined ? undefined : rec.usesMax + usesBonusOf(s);
+  const usesMax = rec.usesMax === undefined ? undefined : rec.usesMax + usesBonusOf(s) + (rec.hitWeights.length && !rec.usesLimited ? attackUsesBonus(m.resonance) : 0);
   if (usesMax !== undefined && !(m.utahime && rec.isEx && !rec.usesLimited) && (m.uses[rec.name] ?? 0) >= usesMax) throw new Error(`${a.skill}は使用回数の上限(${usesMax}回)に達しています`);
   const castFx = rec.effects ?? [];
   if (castFx.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'))) {
@@ -664,11 +714,31 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   }
   if (s.members.indexOf(m) >= FRONT_SIZE && !rec.allowBack && !(s.syncBackOk && synced(s, m))) throw new Error(`${m.name}は後衛のため行動できません`);
   if (m.acted) throw new Error(`${m.name}は今回の行動ターンに行動済みです`);
+  if (rec.orb?.ally && !s.members.some((x) => x.id === a.allyTargetId)) throw new Error('対象の味方を選んでください');
   m.acted = true;
+  const tokenAtk = Math.min(10, m.tokens ?? 0) * Math.max(0, ...abilitiesOf(m).map((f) => (f.kind === 'tokenPer' ? f.amount : 0))); // 気魄(小/強化)は高い方のみ
   if (rec.epCost) m.ep = (m.ep ?? 0) - rec.epCost;
+  if (rec.tokenCost) m.tokens = (m.tokens ?? 0) - rec.tokenCost;
   if (rec.epGain) addEp(s, m, rec.epGain);
   if (m.mode?.t === 'botsunyu' && rec.isEx) m.mode = undefined;
+  const wasExtra = !!m.extra;
+  m.extra = false;
+  const noExtra = mode?.t === 'botsunyu' && rec.name.includes('虚心');
+  if (noExtra) s.enemy.pool.add({ id: '蝕', icon: 'hacking', value: 1, turns: 2, source: rec.name }); // 全能力-100(2ターン)
+  if (rec.extraTurn && !noExtra && !(rec.extraNoChain && wasExtra)) {
+    const ts = rec.extraTurn === 'self' ? [m] : rec.extraTurn === 'ally' ? s.members.filter((x) => x.id === a.allyTargetId) : s.members.slice(0, FRONT_SIZE);
+    for (const t of ts) {
+      if (t.extra) continue; // すでに追加ターン待ち: 重複しない
+      if (!t.acted) { t.extraQ = 1; continue; } // まだ行動していなければ、その行動のあとに発生
+      t.acted = false;
+      t.extra = true;
+      s.log.push(...fire(s, t, abilitiesOf(t), 'extraStart').map((x) => `T${s.turn} ${x}`));
+    }
+    s.log.push(`T${s.turn} ${m.name}: 追加ターン(${ts.map((t) => t.name).join('・')})`);
+  }
+  startQueuedExtra(s, m); // 未行動のときに付与された追加ターンは、いまの行動の後に発生する
   if (rec.shadow) m.shadow = rec.shadow;
+  const isOgya = rec.name === 'バウンシー・ブルーミー';
   if (rec.utahimeTurns) s.members.forEach((x) => { x.utahime = rec.utahimeTurns; });
   const gaugeAction = { hits: rec.hitWeights.length };
 
@@ -677,7 +747,7 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   // 「○部隊の全能力+N」などの常時の加算を含めた、今の能力値
   const bonus = statBonus(s, m);
   const st = { power: m.stats.power + bonus, dex: m.stats.dex + bonus, vit: m.stats.vit + bonus, spi: m.stats.spi + bonus, int: m.stats.int + bonus, luck: m.stats.luck + bonus };
-  m.uses[rec.name] = (m.uses[rec.name] ?? 0) + 1;
+  if (!(rec.extraFreeUse && m.extra)) m.uses[rec.name] = (m.uses[rec.name] ?? 0) + 1;
   const notes: string[] = [];
   const level = a.skillLevel ?? 1;
   const orb = a.orbEnhance ?? 0;
@@ -698,15 +768,15 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
       casterStats: st, enemyStat: enemyStatNow(), skillLevel: level, orbEnhance: orb,
       enhance: (g.kind === 'debuff' ? enhanceDebuff : enhanceBuff) + (g.icon === 'elemField' ? 0 : ab.effectBonus[g.icon] ?? 0)
         // 超越・ハイブーストの効果量+20%
-        + (g.icon !== 'elemField' && (transcended(s, m) || synced(s, m)) && (g.kind === 'debuff' || g.icon === 'skillAtk') ? 0.2 : 0),
+        + ((transcended(s, m) || synced(s, m)) && (g.kind === 'debuff' || g.icon === 'skillAtk') ? 0.2 : synced(s, m) && g.icon === 'elemAtk' ? 0.2 : 0),
     }) + (g.icon === 'elemField' ? ab.effectBonus.elemField ?? 0 : 0); // フィールドの強化は効果値に直接加算する
     const e = {
       id: `${a.skill}:${g.icon}:${s.turn}`, icon: g.icon, value, source: a.skill, element: g.element,
-      turns: g.side === 'enemy' ? (a.turns === null ? null : (a.turns ?? rec.textTurns ?? 1) + ab.debuffTurns) : ON_USE.includes(g.icon) && a.turns === undefined ? null : turns,
-      onUse: g.side !== 'enemy' && ON_USE.includes(g.icon) && a.turns === undefined,
+      turns: g.side === 'enemy' ? (a.turns === null ? null : (a.turns ?? rec.textTurns ?? 1) + ab.debuffTurns) : (g.onUse || ON_USE.includes(g.icon)) && a.turns === undefined ? null : g.turns ?? turns,
+      onUse: g.side !== 'enemy' && (g.onUse || ON_USE.includes(g.icon)) && a.turns === undefined,
     };
     if (g.side === 'enemy') s.enemy.pool.add(e);
-    else for (const id of a.buffTargets ?? [m.id]) find(s.members, id, 'member').pool.add({ ...e });
+    else for (const id of a.buffTargets ?? (rec.orb?.ally && a.allyTargetId ? [a.allyTargetId] : [m.id])) find(s.members, id, 'member').pool.add({ ...e });
     applied.push({ icon: g.icon, value, side: g.side });
   };
 
@@ -758,8 +828,9 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     // 特殊攻撃は味方バフを受けない(以下の加算は special でないときだけ)
     const atkFrame = special ? 1 : 1
       + m.pool.total('skillAtk') + m.pool.totalFor('elemAtk', rec.element, rec.weapon) + m.pool.total('charge')
-      + m.pool.totalFor('elemField', rec.element, rec.weapon) + m.pool.total('shingan') + m.passiveAtk + equipAtk + ab.skillAtk
-      + (transcended(s, m) ? TRANSCEND_BONUS.skillAtk : 0) + (m.mode?.t === 'kishin' ? 3 : 0) + (synced(s, m) ? 1.8 : 0); // ハイブースト+180%
+      + m.pool.totalFor('elemField', rec.element, rec.weapon) + m.pool.total('shingan') + (m.mode?.t === 'kishin' ? 1.2 : 0) + tokenAtk + m.passiveAtk + equipAtk + ab.skillAtk
+      + (transcended(s, m) ? TRANSCEND_BONUS.skillAtk : 0) + (m.mode?.t === 'kishin' ? 3 : 0) + (synced(s, m) ? 1.8 : 0) // ハイブースト+180%
+      + (m.ogya ? 0.3 : 0); // オギャり(攻撃バフ枠への加算は仮定)
     const burst = !special && bursting(s, m);
     const critMult = burst ? 1.5 + Math.max(critBonus, 1) : crit ? 1.5 + critBonus : 1; // バーストは単独発動
     const dpBase = base * (atkFrame + pierceDp) * critMult;
@@ -768,12 +839,13 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     const ep = s.enemy.pool;
     const def = defenseDebuffFrame({
       defDown: ep.values('defDown'), defDownPerm: ep.values('defDownPerm'),
-      elemDefDown: ep.values('elemDefDown'), elemDefDownPerm: ep.values('elemDefDownPerm'),
+      elemDefDown: ep.valuesFor('elemDefDown', rec.element), elemDefDownPerm: ep.valuesFor('elemDefDownPerm', rec.element),
       dpDefDown: [...ep.values('dpDefDown')], weak: ep.values('weak'), weakPerm: ep.values('weakPerm'),
     }, affinity > 1);
 
-    const hpSpecial = Number(/対HPダメージ\+(\d+)%/.exec(rec.note ?? '')?.[1] ?? 0) / 100 + (mode?.t === 'kamui' ? 0.2 : 0);
-    const dpSpecial = Number(/対DPダメージ\+(\d+)%/.exec(rec.note ?? '')?.[1] ?? 0) / 100;
+    const hpSpecial = Number(/対HPダメージ\+(\d+)%/.exec(rec.note ?? '')?.[1] ?? 0) / 100 + (mode?.t === 'kamui' ? 0.2 : 0) + (rec.extraHpSpecial && m.extra ? rec.extraHpSpecial : 0);
+    const kyoshin = mode?.t === 'botsunyu' && rec.name.includes('虚心');
+    const dpSpecial = Number(/対DPダメージ\+(\d+)%/.exec(rec.note ?? '')?.[1] ?? 0) / 100 + (kyoshin ? 1 : 0);
     // 連撃: 種類(特大50%/大25%/中12%/小6%)ごとに追加ヒット数が決まる。種類不明の 'combo' は config.comboChunk で割る
     const comboByType = {
       comboXL: m.pool.total('comboXL') + (ab.combo.comboXL ?? 0), comboL: m.pool.total('comboL') + (ab.combo.comboL ?? 0),
@@ -795,9 +867,9 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     });
     breakdown = {
       skillPower: W, orb: orbPart, baseDamage: base, odMult, atkFrame, critMult, defDebuff: def.hp, dpDefDebuff: def.dp,
-      combo: comboTotal, skillDestruction, hpSpecial, abilityAtk: ab.skillAtk, abilityDestruction: ab.destruction + (transcended(s, m) ? TRANSCEND_BONUS.destruction : 0), critRate: 0, spCost: cost, equipAtk, pierceDp, pierceHp, blast, chain: 0, drive: 0, totalHits: 0, odPerHit: 2.5, perHit: sim.perHit,
+      combo: comboTotal, skillDestruction, hpSpecial, abilityAtk: ab.skillAtk, abilityDestruction: ab.destruction + tokenAtk + (transcended(s, m) ? TRANSCEND_BONUS.destruction : 0), critRate: 0, spCost: cost, equipAtk, pierceDp, pierceHp, blast, chain: 0, drive: 0, totalHits: 0, odPerHit: 2.5, perHit: sim.perHit,
     };
-    damage = sim.capped; // 平均値(ブレ幅1.0)
+    damage = m.orb?.limiter ? 1 : sim.capped; // 平均値(ブレ幅1.0)。ダメージリミッターON中は1
     dpDamage = Math.min(s.enemy.dp, damage);
     hpDamage = Math.max(0, damage - s.enemy.dp);
     broke = s.enemy.dp > 0 && damage >= s.enemy.dp;
@@ -811,7 +883,7 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     const totalHits = hits.length;
     const allPct = new Map<string, number>();
     for (const f of s.members.slice(0, FRONT_SIZE)) if (f.odAllPct) allPct.set(f.character ?? f.id, f.odAllPct);
-    const perHit = odPerHit({ drive, allPct: [...allPct.values()].reduce((x, y) => x + y, 0), selfPct: m.odSelfPct + ab.odGainBonus });
+    const perHit = odPerHit({ drive, allPct: [...allPct.values()].reduce((x, y) => x + y, 0), selfPct: m.odSelfPct + ab.odGainBonus + (m.ogya ? 20 : 0) });
     const before = s.od.gauge;
     const next = addOdForAttack({ gauge: before }, { type: 'skill', hits: totalHits, affinityOk: affinity >= 1, perHit });
     s.od.gauge = next.gauge;
@@ -826,15 +898,46 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   }
 
   post.forEach(applyGrant);
+  const orbFx = rec.orb;
+  if (orbFx?.heal) {
+    const v = Math.round(skillEffectValue({ kind: 'heal', range: orbFx.heal, sp: rec.sp, stat: st.int, skillLevel: 1 }) * (synced(s, m) ? 1.5 : 1));
+    const before = m.dp;
+    m.dp = Math.min(m.maxDp, m.dp + v);
+    notes.push(`DP+${m.dp - before}`);
+  }
+  if (orbFx?.od) { s.od.gauge = Math.min(300, s.od.gauge + orbFx.od); odGain += orbFx.od; notes.push(`ODゲージ+${orbFx.od}%`); }
+  if (orbFx?.selfSp) { giveSp(m, Math.max(0, Math.min(orbFx.selfSp, 20 - m.sp)), 20); notes.push(`SP→${m.sp}`); }
+  if (orbFx?.morale) { m.morale = Math.min(10, m.morale + orbFx.morale); notes.push(`士気Lv${m.morale}`); }
+  if (orbFx?.hpRatio && (s.enemy.affinity[rec.element!] ?? 1) > 1) {
+    hpDamage = Math.min(500_000, Math.floor(s.enemy.hp * 0.1));
+    damage = hpDamage;
+    s.enemy.hp -= hpDamage;
+    notes.push(`HP割合ダメージ ${hpDamage.toLocaleString('ja-JP')}`);
+  }
   // きっかけで発動する効果: ブレイク時・撃破時(アビリティ)、スキル本文の効果(SP上昇・ODゲージ上昇)
-  if (broke) notes.push(...fire(s, m, m.abilities, 'onBreak'));
-  if (killed) notes.push(...fire(s, m, m.abilities, 'onKill'));
+  if (broke) notes.push(...fire(s, m, abilitiesOf(m), 'onBreak'));
+  if (killed) notes.push(...fire(s, m, abilitiesOf(m), 'onKill'));
+  const spOthers = s.members.map((x) => x.sp);
   notes.push(...fire(s, m, castFx, 'cast', { allyId: a.allyTargetId, spNow: spBefore }));
-  if (rec.isEx) notes.push(...fire(s, m, m.abilities, 'afterEx', { spNow: m.sp }));
-  notes.push(...fire(s, m, m.abilities, 'afterSkill', { skill: baseSkillName(rec.name), spNow: m.sp }));
+  s.members.forEach((x, i) => { // 共鳴 Q.E.D: 他の味方のスキルでSPが上がった
+    const od = x !== m && x.sp > spOthers[i] ? spToOd(x.resonance) : 0;
+    if (od) { s.od.gauge = Math.min(300, s.od.gauge + od); notes.push(`共鳴:Q.E.D ODゲージ+${od}%`); }
+  });
+  if (isOgya) { s.members.forEach((x) => { if (x !== m) x.ogya = 3; }); notes.push('味方にオギャり状態(3ターン)'); } // 重複せず3に戻る
+  if (rec.isEx) notes.push(...fire(s, m, abilitiesOf(m), 'afterEx', { spNow: m.sp }));
+  notes.push(...fire(s, m, abilitiesOf(m), 'afterSkill', { skill: baseSkillName(rec.name), spNow: m.sp }));
   s.log.push(`T${s.turn} ${m.name}: ${a.skill} SP-${cost}` + (isAttack ? ` ダメージ${Math.round(damage).toLocaleString('ja-JP')}` : '') + (notes.length ? ` [${notes.join(' / ')}]` : ''));
   gainTactics(s, m, gaugeAction); // この行動の効果は行動後のゲージに反映
   return { state: s, result: { damage, dpDamage, hpDamage, odGain, broke, grants: applied, affinity, notes, breakdown } };
+}
+
+function startQueuedExtra(s: BattleState, m: Member) {
+  if (!m.extraQ) return;
+  m.extraQ = 0;
+  if (m.extra) return;
+  m.acted = false;
+  m.extra = true;
+  s.log.push(...fire(s, m, abilitiesOf(m), 'extraStart').map((x) => `T${s.turn} ${x}`));
 }
 
 /** 前衛のキャラが通常攻撃を行う(行動済みにして、ODゲージ+7.5%)。ダメージ計算は未実装 */
@@ -847,6 +950,9 @@ export function performNormalAttack(prev: BattleState, memberId: string): Battle
   if (m.acted) throw new Error(`${m.name}は今回の行動ターンに行動済みです`);
   if (m.stun) throw new Error(`${m.name}は行動不能です`);
   m.acted = true;
+  m.extra = false;
+  m.pool.consume([], 'critRate'); // クリティカル率の回数制バフは通常攻撃でも消費
+  startQueuedExtra(s, m);
   s.od.gauge = addOdForAttack({ gauge: s.od.gauge }, { type: 'normal', hits: 3, affinityOk: true }).gauge;
   s.log.push(`T${s.turn} ${m.name}: 通常攻撃 OD+7.5%`);
   gainTactics(s, m, { normal: true });
@@ -874,7 +980,7 @@ export function startTurn(prev: BattleState): BattleState {
     s.members.forEach((m, i) => giveSp(m, i < FRONT_SIZE ? s.config.spPerTurn + m.spRegenBonus : s.config.spPerTurnBack));
     const notes: string[] = [];
     s.syncBackOk = s.tactics?.t === 'sync' && s.gauge === 1000;
-    for (const m of s.members) notes.push(...fire(s, m, m.abilities, 'turnStart'));
+    for (const m of s.members) notes.push(...fire(s, m, abilitiesOf(m), 'turnStart'));
     if (notes.length) s.log.push(`T${s.turn} ターン開始: ${notes.join(' / ')}`);
   }
   return s;
@@ -902,10 +1008,10 @@ export function activateOd(prev: BattleState, interrupt: boolean, level?: 1 | 2 
   const actedBefore = Object.fromEntries(s.members.map((m) => [m.id, m.acted]));
   s.members.forEach((m) => { m.acted = false; }); // OD中は前衛が改めて1人1行動できる
   // 発動に必要なゲージは変わらず、支払いだけを軽減する(重複はしない扱い)
-  const discount = Math.max(0, ...s.members.flatMap((m) => m.abilities.map((f) => (f.kind === 'odCost' ? f.amount : 0))));
+  const discount = Math.max(0, ...s.members.flatMap((m) => abilitiesOf(m).map((f) => (f.kind === 'odCost' ? f.amount : 0))));
   s.od = { gauge: s.od.gauge - lv * (100 - discount), active: true, level: lv, actionsLeft: extraTurns, afterOd: interrupt ? 'enemyTurn' : 'playerTurn', actedBefore };
   s.members.forEach((m) => giveSp(m, sp)); // ODのSPは全員に入る
-  for (const m of s.members) fire(s, m, m.abilities, 'odStart');
+  for (const m of s.members) fire(s, m, abilitiesOf(m), 'odStart');
   s.log.push(`T${s.turn} OD${lv}発動 全員SP+${sp} 追加行動${extraTurns}`);
   return s;
 }
@@ -935,6 +1041,7 @@ export function endTurn(prev: BattleState): BattleState {
   const s = cloneState(prev);
   s.members.forEach((m) => {
     if (m.utahime) m.utahime -= 1;
+    if (m.ogya) m.ogya -= 1;
     if (m.stun) m.stun -= 1;
     if (m.mode?.t === 'kishin') {
       const turns = m.mode.turns! - 1;
@@ -1027,6 +1134,10 @@ export function runRound(prev: BattleState, plans: Plan[], enemyPlan: EnemyPlan,
   const notes: string[] = [];
   let interrupted = false;
 
+  for (const p of plans) { // 追加ターンの「何もしない」は権利を放棄
+    const x = s.members.find((y) => y.id === p.casterId);
+    if (p.kind === 'pass' && x?.extra) { x.extra = false; x.acted = true; }
+  }
   for (const p of orderPlans(s, plans, cat)) {
     const m = s.members.find((x) => x.id === p.casterId);
     if (!m) throw new Error('行動予定のキャラが編成にいません');
@@ -1047,7 +1158,11 @@ export function runRound(prev: BattleState, plans: Plan[], enemyPlan: EnemyPlan,
   }
 
   let goEnemy = false;
-  if (interrupted) {
+  const extraPending = !interrupted && s.members.some((x) => x.extra && !x.acted);
+  if (extraPending) {
+    s.members.forEach((x) => { if (!x.extra) x.acted = true; }); // 追加ターンを得た人だけが行動する
+    notes.push('追加ターンの行動を選んでください(左から・攻撃を伴わないスキルが先)');
+  } else if (interrupted) {
     goEnemy = false; // OD中の行動ターンを先に行う
   } else if (inOd) {
     s = endOdAction(s);
@@ -1063,7 +1178,7 @@ export function runRound(prev: BattleState, plans: Plan[], enemyPlan: EnemyPlan,
       // 「敵行動開始時、○属性弱点の敵の攻撃ステータスを下げる」: 敵が行動する間だけ能力値が下がる
       let down = 0;
       for (const owner of s.members) {
-        for (const fx of owner.abilities) {
+        for (const fx of abilitiesOf(owner)) {
           if (fx.kind !== 'enemyStatDown' || fx.trigger !== 'enemyActionStart' || !condOk(s, owner, fx.cond)) continue;
           if (fx.element && (s.enemy.affinity[fx.element] ?? 1) <= 1) continue;
           down += fx.amount;
@@ -1129,7 +1244,9 @@ export function enemyAttack(prev: BattleState, a: EnemyAttackAction): { state: B
       m.shadow -= 1;
       return { id: m.id, name: m.name, defStat, multiplier, fixedOne, damage: 0, dpDamage: 0, hpDamage: 0 };
     }
-    const damage = fixedOne ? 1 : Math.max(1, Math.round(s.enemy.baseDamage * multiplier * a.power));
+    // [仮定] 攻撃力ダウン・防御力アップは、被ダメージに (1-値) を掛ける
+    const cut = Math.max(0, 1 - s.enemy.pool.total('atkDown')) * Math.max(0, 1 - m.pool.total('defUp') - (m.orb?.defBoost ? 0.1 : 0));
+    const damage = fixedOne ? 1 : Math.max(1, Math.round(s.enemy.baseDamage * multiplier * a.power * cut));
     const dpDamage = Math.min(m.dp, damage);
     m.dp -= dpDamage;
     const hpDamage = Math.min(m.hp, damage - dpDamage);

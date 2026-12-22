@@ -252,8 +252,8 @@ export class EffectPool {
   }
 
   /** 攻撃スキル使用で、回数制バフ(適用中の最大2つ/種類)を消費し、予約を繰り上げる */
-  consume(keys: (string | null | undefined)[]): void {
-    this.active = this.active.filter((e) => !(e.onUse && (!e.element || keys.includes(e.element))));
+  consume(keys: (string | null | undefined)[], icon?: string): void {
+    this.active = this.active.filter((e) => !(e.onUse && (!icon || e.icon === icon) && (!e.element || keys.includes(e.element))));
     this.refill();
   }
 
@@ -290,6 +290,11 @@ export class EffectPool {
   /** 同一アイコンの合計。属性限定の効果は、keys のどれかに一致するときだけ数える */
   totalFor(icon: string, ...keys: (string | null | undefined)[]): number {
     return this.active.filter((e) => e.icon === icon && (!e.element || keys.includes(e.element))).reduce((a, e) => a + e.value, 0);
+  }
+
+  /** values の属性限定版(属性指定のない効果は常に含む) */
+  valuesFor(icon: string, key: string | null): number[] {
+    return this.active.filter((e) => e.icon === icon && (!e.element || e.element === key)).map((e) => e.value);
   }
 
   /** 同一アイコンの有効な効果値を一覧で返す(上位2つ合算などに使う) */

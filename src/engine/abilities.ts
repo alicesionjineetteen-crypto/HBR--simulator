@@ -8,6 +8,7 @@ export type Trigger =
   | 'battleStart' // バトル開始時
   | 'firstBattle' // 初戦開始時
   | 'turnStart' // ターン開始時
+  | 'extraStart' // 追加ターン開始時
   | 'actionStart' // 行動開始時(自分がスキルを使うとき)
   | 'odStart' // オーバードライブ開始時 / OD中
   | 'passive' // 常時
@@ -19,6 +20,7 @@ export type Trigger =
   | 'cast'; // スキルを使ったとき(スキル本文の効果)
 
 export interface Cond {
+  dpHalf?: boolean; // DPが50%以上
   epAtLeast?: number;
   utahime?: boolean; // 歌姫の加護状態のとき
   front?: boolean; // 前衛にいるとき
@@ -68,6 +70,10 @@ export type AbilityEffect = { trigger: Trigger; cond: Cond; ambiguous?: boolean;
   | { kind: 'extraTurn' }
   | { kind: 'ep'; amount: number }
   | { kind: 'epCapOd'; amount: number }
+  | { kind: 'extraStart'; sp: number; morale: number; tokens: number; limit: number } // 神獣の鼓動
+  | { kind: 'extraSpOthers'; amount: number } // 自身が追加ターン開始時、自身以外の味方のSP+N
+  | { kind: 'tokenPer'; amount: number } // 気魄: トークン1つにつきスキル攻撃力&破壊率上昇量
+  | { kind: 'survive' } // サバイブストラテジー
   | { kind: 'gear' } // ギアスロット: 他の味方のDP-3%、自身のEP+2
   | { kind: 'shadow'; count: number } // 自身に影分身
 );
@@ -155,6 +161,12 @@ function parseClauseInner(raw: string, defaultTrigger: Trigger, ctx: Ctx): Abili
   if ((m = /^オーバードライブ発動時自身のEP\+(\d+)/.exec(c))) { push({ kind: 'ep', amount: +m[1], trigger: 'odStart' }); return out; }
   if ((m = /OD中は自身のEPの上限が(\d+)になる/.exec(c))) { push({ kind: 'epCapOd', amount: +m[1], ...P }); return out; }
   if ((m = /^行動選択時、自身のEPが(\d+)以上のとき自身のスキル攻撃力\+(\d+)%/.exec(c))) { push({ kind: 'skillAtk', who: 'self', amount: +m[2] / 100, trigger: 'actionStart', cond: { epAtLeast: +m[1] } }); return out; }
+
+  if ((m = /^自身が追加ターン開始時、自身のSP\+(\d+)、士気レベル\+(\d+)、トークン\+(\d+)\(出撃中(\d+)回\)/.exec(c))) { push({ kind: 'extraStart', sp: +m[1], morale: +m[2], tokens: +m[3], limit: +m[4], trigger: 'extraStart' }); return out; }
+  if ((m = /^自身が追加ターン開始時、自身のSP\+(\d+)$/.exec(c))) { push({ kind: 'extraStart', sp: +m[1], morale: 0, tokens: 0, limit: 99, trigger: 'extraStart' }); return out; }
+  if ((m = /^自身が追加ターン開始時、自身以外の味方のSP\+(\d+)/.exec(c))) { push({ kind: 'extraSpOthers', amount: +m[1], trigger: 'extraStart' }); return out; }
+  if ((m = /^行動開始時、自身のトークン1つにつき自身のスキル攻撃時の破壊率上昇量&スキル攻撃力\+(\d+)%/.exec(c))) { push({ kind: 'tokenPer', amount: +m[1] / 100, trigger: 'passive' }); return out; }
+  if (/^ターン開始時自身のSPが20以上のとき、自身のSP-3。自身を除く味方全体のSP\+1/.test(c)) { push({ kind: 'survive', trigger: 'turnStart' }); return out; }
 
   // 上限突破つきのSP上昇
   if ((m = /(?:味方)?全体のSP\+(\d+)\(SP(\d+)まで上限突破可\)/.exec(c))) { push({ kind: 'sp', target: { t: 'all' }, amount: +m[1], cap: +m[2] }); return out; }
@@ -346,6 +358,10 @@ function parseClauseInner(raw: string, defaultTrigger: Trigger, ctx: Ctx): Abili
 export function parseEffectText(text: string, defaultTrigger: Trigger = 'passive'): ParsedText {
   const effects: AbilityEffect[] = [];
   const unparsed: string[] = [];
+  // 文をまたぐ効果は、分割する前に全文で判定する
+  if (/^ターン開始時自身のSPが20以上のとき、自身のSP-3。自身を除く味方全体のSP\+1/.test(text.trim())) {
+    return { effects: [{ kind: 'survive', trigger: 'turnStart', cond: {} } as AbilityEffect], unparsed: [] };
+  }
   const ctx: Ctx = {};
   const clauses = text.split(/[。]|(?<=[^\d])、さらに/).map((s) => s.trim()).filter(Boolean);
   for (const cl of clauses) {
