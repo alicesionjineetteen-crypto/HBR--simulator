@@ -5,6 +5,9 @@ import {
   FRONT_SIZE, activateOd, cloneState, maxOdLevel, moveMember, orderPlans, runRound, startBattle, startTurn, swapMembers,
 } from '../engine/battle.ts';
 import { resonanceEffects, resonanceList, spToOd, attackUsesBonus } from '../engine/resonance.ts';
+import { MOTIVATION } from '../engine/states.ts';
+import Records from './Records.tsx';
+import { resonanceMatch } from '../resonanceMatch.ts';
 import { MODE_OWNER, activateMode, deactivateMode, setTactics } from '../engine/battle.ts';
 import type { BattleState, EnemyPlan, Member, Plan, RoundEntry, SkillResult, TakenResult } from '../engine/battle.ts';
 import { CSV_CASE, csvCase, emptyBattle } from '../presets.ts';
@@ -93,6 +96,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
   const [history, setHistory] = useState<BattleState[]>([]);
   const [round, setRound] = useState<{ entries: RoundEntry[]; taken: TakenResult[] | null; notes: string[]; turnEnded: boolean; turn: number } | null>(null);
   const [error, setError] = useState('');
+  const [showRecords, setShowRecords] = useState(false);
   const [enemyMax, setEnemyMax] = useState({ dp: 55_000_000, hp: 1_000_000_000 });
   const [enemyMode, setEnemyMode] = useState<'ex' | 'custom'>('custom');
   const [customEnemy, setCustomEnemy] = useState<CustomEnemy>(() => loadCustomEnemy());
@@ -203,7 +207,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
   }, [query, onlyUser, caster?.character, casterIdx]);
   const picked = catalog.skills.get(skillName);
   const odMax = maxOdLevel(state.od.gauge);
-  const needsAlly = !!picked?.orb?.ally || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
+  const needsAlly = !!picked?.orb?.ally || !!picked?.allyPick || /ごきげんダンス/.test(picked?.name ?? '') || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
 
   // ── 行動の予定 ──
   const nextUnplanned = (afterId: string) => {
@@ -260,7 +264,22 @@ export default function Battle({ settings, onPartyChange }: Props) {
         <button onClick={loadCase} title="HBR計算機Ver.4.36.13の入力条件を読み込む。1ターン目の行動を選んで「行動開始」すると、平均ダメージが10,081,021前後になる">検証ケースを読み込む</button>
         <button onClick={loadEmpty}>前衛3・後衛3の空の編成から始める</button>
         <button disabled={!history.length} onClick={undo}>ひとつ戻す</button>
+        <button onClick={() => setShowRecords((v) => !v)}>{showRecords ? '行動記録を閉じる' : `行動記録・保存(${state.records?.length ?? 0})`}</button>
       </div>
+
+      {showRecords && (
+        <Records
+          current={{
+            enemy: `${state.enemy.name}(DP ${enemyMax.dp.toLocaleString('ja-JP')} / HP ${enemyMax.hp.toLocaleString('ja-JP')})`,
+            formation: state.members.map((m, i) => [
+              `${i < 3 ? '前' : '後'} ${m.name}`, m.styleId && `${m.styleId} ${settingFor(settings, m.styleId).limitBreak}凸`,
+              m.resonance && `共鳴:${m.resonance.name} ${m.resonance.level}凸`,
+              m.orb?.defBoost && 'ディフェンスブースト', m.orb?.limiter && 'ダメージリミッター',
+            ].filter(Boolean).join(' / ')),
+            records: state.records ?? [],
+          }}
+        />
+      )}
 
       {/* ステータス帯 */}
       <section className="strip" aria-label="戦況">
@@ -390,7 +409,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
             const run = (el?: string) => { try { commit(activateMode(state, m.id, t!, el)); } catch (e) { setError((e as Error).message); } };
             const badges = [
               m.extra && '追加ターン', m.extraQ && `追加ターン予約×${m.extraQ}`, m.stun && '行動不能',
-              m.shadow && `影分身×${m.shadow}`, m.ogya && `オギャり 残${m.ogya}T`, m.utahime && `歌姫の加護 残${m.utahime}T`,
+              m.shadow && `影分身×${m.shadow}`, m.ogya && `オギャり 残${m.ogya}T`, (m.shimobe || m.resonance?.name === '忠義') && 'しもべ', m.motivation && `やる気:${m.motivation}`, m.omen && (m.omen === 'strong' ? '吉兆強化' : '吉兆'), ...(state.seals ?? []).filter((e) => m.element?.includes(e)).map((e) => `${e}の印Lv${state.members.filter((x) => x.element?.includes(e)).length}`), m.utahime && `歌姫の加護 残${m.utahime}T`,
               m.ep !== undefined && `EP${m.ep}`, m.tokens && `トークン${m.tokens}`, m.morale > 0 && `士気Lv${m.morale}`,
               m.mode && `${{ kishin: '鬼神', botsunyu: `没入(${m.mode.element ?? ''})`, kamui: '神威' }[m.mode.t]}${m.mode.turns ? ` 残${m.mode.turns}T` : ''}`,
             ].filter(Boolean) as string[];
@@ -454,10 +473,39 @@ export default function Battle({ settings, onPartyChange }: Props) {
                 <label>共鳴(サポート枠)
                   <select value={caster.resonance?.name ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.resonance = e.target.value ? { name: e.target.value, level: caster.resonance?.level ?? 0 } : undefined; })}>
                     <option value="">なし</option>
-                    {resonanceList.map((r) => { const v = { name: r.name, level: 0 }; return <option key={r.name} value={r.name}>{r.name}{resonanceEffects(v).length || spToOd(v) || attackUsesBonus(v) ? '' : '(未対応)'}</option>; })}
+                    {resonanceList.map((r) => { const v = { name: r.name, level: 0 }; return <option key={r.name} value={r.name}>{r.name}{r.name === '忠義' || resonanceEffects(v).length || spToOd(v) || attackUsesBonus(v) ? '' : '(効果は未反映)'}</option>; })}
                   </select>
                 </label>
                 {caster.resonance && <label>凸<Num value={caster.resonance.level} onChange={(v) => edit((s) => { s.members.find((y) => y.id === caster.id)!.resonance = { name: caster.resonance!.name, level: Math.max(0, Math.min(4, Math.round(v))) }; })} width={48} /></label>}
+              </div>
+            )}
+            {caster?.resonance && (() => {
+              const res = caster.resonance!;
+              const info = resonanceMatch(res.name, caster.element ?? null);
+              const elements = info.holders.map((h) => `${h.label}: ${h.element ?? '不明'}`).join(' / ');
+              return (
+                <div>
+                  <p>効果({res.level ? `${res.level}凸` : '無凸'}): {resonanceList.find((r) => r.name === res.name)?.levels[res.level]}</p>
+                  {info.status === 'ok' && <p>属性一致: {info.matched.map((h) => h.label).join(' / ')}</p>}
+                  {info.status === 'ng' && <p className="error">⚠ 属性が一致しません(本体: {caster.element} / {elements})</p>}
+                  {info.status === 'unknown' && <p>属性を確認できません(本体のスタイルを選んでください)</p>}
+                </div>
+              );
+            })()}
+            {caster && (
+              <div className="row">
+                <label className="check"><input type="checkbox" checked={!!caster.shimobe} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.shimobe = e.target.checked; })} />しもべ</label>
+                <label>やる気
+                  <select value={caster.motivation ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.motivation = (e.target.value || undefined) as keyof typeof MOTIVATION | undefined; })}>
+                    <option value="">なし</option>
+                    {Object.keys(MOTIVATION).map((k) => <option key={k}>{k}</option>)}
+                  </select>
+                </label>
+                <label>吉兆
+                  <select value={caster.omen ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.omen = (e.target.value || undefined) as 'normal' | 'strong' | undefined; })}>
+                    <option value="">なし</option><option value="normal">吉兆</option><option value="strong">吉兆強化</option>
+                  </select>
+                </label>
               </div>
             )}
             {needsAlly && (

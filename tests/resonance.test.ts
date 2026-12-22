@@ -19,3 +19,8 @@ assert.equal(s.members[0].ogya, 3);
 assert.equal(s.members[1].ogya, undefined);
 assert.equal(s.members[1].pool.total('skillAtk'), 0);
 console.log('resonance tests passed');
+
+const { resonanceMatch } = await import('../src/resonanceMatch.ts');
+assert.equal(resonanceMatch('つめとぎ', '氷').status, 'ok');
+assert.equal(resonanceMatch('つめとぎ', '火').status, 'ng');
+assert.equal(resonanceMatch('エスプレッソ', '光').status, 'ok');

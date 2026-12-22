@@ -34,6 +34,10 @@ import {
 } from './engine.ts';
 import type { DESTRUCTION_FACTOR, EffectKind, Equipment, OdState } from './engine.ts';
 import { baseSkillName } from './abilities.ts';
+import { sealOf } from './stateRules.ts';
+import { record } from './record.ts';
+import type { ActionRecord } from './record.ts';
+import { MOTIVATION, SHIMOBE_WEAK_BONUS } from './states.ts';
 import { attackUsesBonus, resonanceEffects, spToOd } from './resonance.ts';
 import type { Resonance } from './resonance.ts';
 import type { OrbEffect } from './orbs.ts';
@@ -52,6 +56,7 @@ export interface Stats {
 
 export interface SkillRec {
   orb?: OrbEffect; // オーブスキル
+  allyPick?: boolean; // 味方単体を選ぶ
   epCost?: number;
   epGain?: number;
   extraTurn?: 'self' | 'front' | 'ally';
@@ -118,6 +123,8 @@ export interface Catalog {
 /** 本体のアビリティ+サポート枠の共鳴アビリティ */
 const abilitiesOf = (m: Member): AbilityEffect[] => (m.resonance ? [...m.abilities, ...resonanceEffects(m.resonance)] : m.abilities);
 
+export const isShimobe = (m: Member) => !!m.shimobe || m.resonance?.name === '忠義';
+
 /** 前衛の人数。members の先頭からこの人数が前衛(1ターンに各1行動し、被弾する)、残りが後衛 */
 export const FRONT_SIZE = 3;
 
@@ -163,6 +170,9 @@ export interface Member {
   tokens?: number; // トークンは手入力
   resonance?: Resonance; // サポート枠の共鳴アビリティ
   ogya?: number; // オギャり状態の残りターン
+  shimobe?: boolean;
+  motivation?: keyof typeof MOTIVATION;
+  omen?: 'normal' | 'strong';
   orb?: { defBoost?: boolean; limiter?: boolean }; // パッシブのオーブスキル
   shadow?: number; // 影分身の残り回数(重複しない)
   utahime?: number; // 歌姫の加護の残りターン
@@ -239,6 +249,8 @@ export interface BattleState {
   enemy: Enemy;
   config: BattleConfig;
   log: string[];
+  records?: ActionRecord[];
+  seals?: string[]; // 付与されている属性の印
 }
 
 // ───────────────────────── 生成・複製 ─────────────────────────
@@ -293,6 +305,7 @@ export function cloneState(s: BattleState): BattleState {
     enemy: { ...s.enemy, affinity: { ...s.enemy.affinity }, pool: s.enemy.pool.clone() },
     config: { ...s.config },
     log: [...s.log],
+    records: [...(s.records ?? [])],
   };
 }
 
@@ -427,6 +440,7 @@ function condOk(s: BattleState, m: Member, c: Cond, spNow: number = m.sp): boole
   if (c.front && idx >= FRONT_SIZE) return false;
   if (c.back && idx < FRONT_SIZE) return false;
   if (c.od && !s.od.active) return false;
+  if (c.allShimobe && !s.members.every(isShimobe)) return false;
   if (c.dpHalf && m.dp < m.maxDp * 0.5) return false;
   if (c.chance && s.config.chanceMode === 'never') return false;
   if (c.spAtLeast !== undefined && spNow < c.spAtLeast) return false;
@@ -480,6 +494,20 @@ function fire(
       owner.used[fx.id] = (owner.used[fx.id] ?? 0) + 1;
     }
     const who = fx.source ?? owner.name;
+    if (fx.kind === 'giveState') {
+      if (fx.state === 'shimobe') owner.shimobe = true;
+      else if (fx.state === 'seal') s.seals = [...new Set([...(s.seals ?? []), fx.element!])];
+      // やる気の初期値は抽選。普通にしておき、画面で変更する
+      else s.members.forEach((x) => { if (fx.state === 'motivation') x.motivation ??= '普通'; else x.omen ??= 'normal'; });
+      notes.push(`${who}: ${fx.state === 'seal' ? `${fx.element}の印` : { shimobe: 'しもべ状態', motivation: 'やる気', omen: '吉兆' }[fx.state]}を付与`);
+      continue;
+    }
+    if (fx.kind === 'stateSp') {
+      const ts = s.members.filter((x) => (fx.state === 'shimobe' ? isShimobe(x) : x.motivation === '絶好調'));
+      ts.forEach((t) => giveSp(t, 1));
+      if (ts.length) notes.push(`${who}: SP+1 → ${ts.map((t) => t.name).join('・')}`);
+      continue;
+    }
     if (fx.kind === 'sp' || fx.kind === 'spRegen') {
       const ts = spTargets(s, owner, fx.target, ctx.allyId);
       const cap = fx.kind === 'sp' ? fx.cap : undefined;
@@ -610,14 +638,26 @@ function addEp(s: BattleState, m: Member, n: number) {
 
 export const MODE_OWNER = { kishin: '手塚咲', botsunyu: '成瀬ヒカリ', kamui: '月城最中' } as const;
 
-/** 鬼神化・没入・神威化(前衛のみ) */
 export function deactivateMode(prev: BattleState, memberId: string): BattleState {
+  const s = deactivateModeCore(prev, memberId);
+  record(prev, s, memberId, '状態を解除');
+  return s;
+}
+
+/** 鬼神化・没入・神威化(前衛のみ) */
+function deactivateModeCore(prev: BattleState, memberId: string): BattleState {
   const s = cloneState(prev);
   find(s.members, memberId, 'member').mode = undefined;
   return s;
 }
 
 export function activateMode(prev: BattleState, memberId: string, t: keyof typeof MODE_OWNER, element?: string): BattleState {
+  const s = activateModeCore(prev, memberId, t, element);
+  record(prev, s, memberId, { kishin: '鬼神化', botsunyu: `没入(${element})`, kamui: '神威化' }[t]);
+  return s;
+}
+
+function activateModeCore(prev: BattleState, memberId: string, t: keyof typeof MODE_OWNER, element?: string): BattleState {
   const s = cloneState(prev);
   const i = s.members.findIndex((x) => x.id === memberId);
   const m = s.members[i];
@@ -662,7 +702,8 @@ export function statBonus(s: BattleState, m: Member): number {
       if (spTargets(s, owner, fx.target).includes(m)) add += fx.amount;
     }
   }
-  return add + teamStatBonus({ morale: m.morale }) + (synced(s, m) ? syncStatAll(s.gauge ?? 0) : 0);
+  const omenTokens = s.members.find((x) => x.character === '桜庭星羅')?.tokens ?? 0;
+  return add + teamStatBonus({ morale: m.morale, motivation: m.motivation, omen: m.omen && { tokens: omenTokens, enhanced: m.omen === 'strong' } }) + (synced(s, m) ? syncStatAll(s.gauge ?? 0) : 0);
 }
 
 /** 味方全体のスキル使用回数上限の加算 */
@@ -672,8 +713,14 @@ function usesBonusOf(s: BattleState): number {
   return n;
 }
 
-/** 「バトル開始時」「初戦開始時」の効果を適用する(SP・ODゲージ・期間つきバフ)。1回だけ */
 export function startBattle(prev: BattleState): BattleState {
+  const s = startBattleCore(prev);
+  record(prev, s, null, 'バトル開始');
+  return s;
+}
+
+/** 「バトル開始時」「初戦開始時」の効果を適用する(SP・ODゲージ・期間つきバフ)。1回だけ */
+function startBattleCore(prev: BattleState): BattleState {
   if (prev.started) throw new Error('バトル開始時の効果は適用済みです');
   const s = cloneState(prev);
   s.started = true;
@@ -690,6 +737,12 @@ export function startBattle(prev: BattleState): BattleState {
 }
 
 export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { state: BattleState; result: SkillResult } {
+  const r = useSkillCore(prev, a, cat);
+  record(prev, r.state, a.casterId, a.skill + (a.allyTargetId ? ` → ${r.state.members.find((x) => x.id === a.allyTargetId)?.name}` : ''));
+  return r;
+}
+
+function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state: BattleState; result: SkillResult } {
   const s = cloneState(prev);
   const m = find(s.members, a.casterId, 'member');
   const baseRec = cat.skills.get(a.skill);
@@ -715,6 +768,7 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   if (s.members.indexOf(m) >= FRONT_SIZE && !rec.allowBack && !(s.syncBackOk && synced(s, m))) throw new Error(`${m.name}は後衛のため行動できません`);
   if (m.acted) throw new Error(`${m.name}は今回の行動ターンに行動済みです`);
   if (rec.orb?.ally && !s.members.some((x) => x.id === a.allyTargetId)) throw new Error('対象の味方を選んでください');
+  if (rec.name.includes('ギガビッグバン') && s.members.filter(isShimobe).length < 6) throw new Error('しもべ状態の味方が6人必要です');
   m.acted = true;
   const tokenAtk = Math.min(10, m.tokens ?? 0) * Math.max(0, ...abilitiesOf(m).map((f) => (f.kind === 'tokenPer' ? f.amount : 0))); // 気魄(小/強化)は高い方のみ
   if (rec.epCost) m.ep = (m.ep ?? 0) - rec.epCost;
@@ -814,7 +868,8 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     // 攻撃バフ枠: スキル攻撃/属性スキル攻撃/チャージはバフ強化の対象。フィールド・心眼・パッシブは直接加算
     // 装備: 属性リング・その他アクセサリは無属性スキルと通常攻撃/追撃には効かない。
     //       アタックピアスはDPブレイク後、ブレイクピアスはDPブレイク前のヒットに効く
-    const critBonus = crit ? m.pool.total('critPower') + m.pool.total('elemCritPower') + ab.critDamage : 0;
+    const seal = sealOf(s.members, s.seals, m.element);
+    const critBonus = crit ? m.pool.total('critPower') + m.pool.total('elemCritPower') + ab.critDamage + seal.critDamage : 0;
     const eq = m.equipment;
     const plain = rec.name.includes('通常攻撃') || rec.name.includes('追撃');
     const equipAtk = rec.element === '無' || plain ? 0 : eq.ringPct + eq.otherAtk;
@@ -830,7 +885,10 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
       + m.pool.total('skillAtk') + m.pool.totalFor('elemAtk', rec.element, rec.weapon) + m.pool.total('charge')
       + m.pool.totalFor('elemField', rec.element, rec.weapon) + m.pool.total('shingan') + (m.mode?.t === 'kishin' ? 1.2 : 0) + tokenAtk + m.passiveAtk + equipAtk + ab.skillAtk
       + (transcended(s, m) ? TRANSCEND_BONUS.skillAtk : 0) + (m.mode?.t === 'kishin' ? 3 : 0) + (synced(s, m) ? 1.8 : 0) // ハイブースト+180%
-      + (m.ogya ? 0.3 : 0); // オギャり(攻撃バフ枠への加算は仮定)
+      + seal.skillDamage // 印Lv1(攻撃バフ枠への加算は仮定)
+      + (m.ogya ? 0.3 : 0) // オギャり(攻撃バフ枠への加算は仮定)
+      // しもべ(共鳴:忠義): 弱点を突くとダメージ+40%、心眼と加算
+      + (isShimobe(m) && (s.enemy.affinity[rec.weapon!] ?? 1) * (s.enemy.affinity[rec.element!] ?? 1) > 1 ? SHIMOBE_WEAK_BONUS : 0);
     const burst = !special && bursting(s, m);
     const critMult = burst ? 1.5 + Math.max(critBonus, 1) : crit ? 1.5 + critBonus : 1; // バーストは単独発動
     const dpBase = base * (atkFrame + pierceDp) * critMult;
@@ -856,7 +914,7 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
     const comboRaw = Object.values(comboByType).reduce((x, y) => x + y, 0) + m.pool.total('combo');
     const comboTotal = mode?.t === 'kishin' ? Math.max(comboRaw, 0.75) : comboRaw; // 連撃(大)×3 単独発動
     const skillDestruction =
-      skillDestructionRate(rec.spEquiv, s.enemy.dr / 100, DESTRUCTION_KIND(rec.note, rec.target)) * (special ? 1 : 1 + m.destructionBonus + ab.destruction + eq.destructionBuff + blast);
+      skillDestructionRate(rec.spEquiv, s.enemy.dr / 100, DESTRUCTION_KIND(rec.note, rec.target)) * (special ? 1 : 1 + m.destructionBonus + ab.destruction + eq.destructionBuff + blast + seal.destruction);
     const hits = buildHits(rec.hitWeights, chunks, skillDestruction);
 
     if (!plain && !special) m.pool.consume([rec.element, rec.weapon]);
@@ -917,6 +975,10 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
   // きっかけで発動する効果: ブレイク時・撃破時(アビリティ)、スキル本文の効果(SP上昇・ODゲージ上昇)
   if (broke) notes.push(...fire(s, m, abilitiesOf(m), 'onBreak'));
   if (killed) notes.push(...fire(s, m, abilitiesOf(m), 'onKill'));
+  if (/ごきげんダンス|魔王の御前/.test(rec.name)) { const t = s.members.find((x) => x.id === a.allyTargetId); if (t) { t.shimobe = true; notes.push(`${t.name}をしもべ状態に`); } }
+  if (rec.name.includes('なかまをふやすおどり')) s.members.slice(FRONT_SIZE).forEach((x) => { x.shimobe = true; });
+  if (rec.name.includes('オリゾン・スタートレイル')) s.members.forEach((x) => { if (x.element?.includes('火')) x.omen = 'strong'; });
+  if (rec.name.includes('グランドスラム')) s.members.forEach((x) => { if (x.motivation) x.motivation = '絶好調'; });
   const spOthers = s.members.map((x) => x.sp);
   notes.push(...fire(s, m, castFx, 'cast', { allyId: a.allyTargetId, spNow: spBefore }));
   s.members.forEach((x, i) => { // 共鳴 Q.E.D: 他の味方のスキルでSPが上がった
@@ -940,8 +1002,14 @@ function startQueuedExtra(s: BattleState, m: Member) {
   s.log.push(...fire(s, m, abilitiesOf(m), 'extraStart').map((x) => `T${s.turn} ${x}`));
 }
 
-/** 前衛のキャラが通常攻撃を行う(行動済みにして、ODゲージ+7.5%)。ダメージ計算は未実装 */
 export function performNormalAttack(prev: BattleState, memberId: string): BattleState {
+  const s = performNormalAttackCore(prev, memberId);
+  record(prev, s, memberId, '通常攻撃');
+  return s;
+}
+
+/** 前衛のキャラが通常攻撃を行う(行動済みにして、ODゲージ+7.5%)。ダメージ計算は未実装 */
+function performNormalAttackCore(prev: BattleState, memberId: string): BattleState {
   const s = cloneState(prev);
   const i = s.members.findIndex((m) => m.id === memberId);
   if (i < 0) throw new Error('キャラが見つかりません');
@@ -977,7 +1045,7 @@ export function startTurn(prev: BattleState): BattleState {
   const s = cloneState(prev);
   s.turnStarted = true;
   if (!s.od.active) {
-    s.members.forEach((m, i) => giveSp(m, i < FRONT_SIZE ? s.config.spPerTurn + m.spRegenBonus : s.config.spPerTurnBack));
+    s.members.forEach((m, i) => giveSp(m, i < FRONT_SIZE ? s.config.spPerTurn + m.spRegenBonus + sealOf(s.members, s.seals, m.element).frontSpPerTurn : s.config.spPerTurnBack));
     const notes: string[] = [];
     s.syncBackOk = s.tactics?.t === 'sync' && s.gauge === 1000;
     for (const m of s.members) notes.push(...fire(s, m, abilitiesOf(m), 'turnStart'));
@@ -991,13 +1059,19 @@ export function maxOdLevel(gauge: number): 0 | 1 | 2 | 3 {
   return Math.min(3, Math.floor(gauge / 100)) as 0 | 1 | 2 | 3;
 }
 
+export function activateOd(prev: BattleState, interrupt: boolean, level?: 1 | 2 | 3): BattleState {
+  const s = activateOdCore(prev, interrupt, level);
+  record(prev, s, null, `OD${s.od.level}発動${interrupt ? '(割り込み)' : ''}`);
+  return s;
+}
+
 /**
  * OD発動。level を省略すると使える最大レベル。レベルLを使うとゲージは L×100% 減り、余剰は残る
  * (240%でレベル2 → 40%残る。300%からレベル1・2も選べる)。SPと追加行動を得る。
  * interrupt=true: 味方の行動中に割り込み発動(OD後は敵ターン)。false: 行動開始前(OD後に再度味方ターン)。
  * OD発動前に付与したバフ・デバフはOD中も継続する(ターンが進まない)。
  */
-export function activateOd(prev: BattleState, interrupt: boolean, level?: 1 | 2 | 3): BattleState {
+function activateOdCore(prev: BattleState, interrupt: boolean, level?: 1 | 2 | 3): BattleState {
   const s = cloneState(prev);
   if (s.od.active) throw new Error('OD中は発動できない');
   const max = maxOdLevel(s.od.gauge);
@@ -1057,8 +1131,14 @@ export function endTurn(prev: BattleState): BattleState {
   return s;
 }
 
-/** 前衛と後衛の入れ替え(2人の位置を交換する)。[要確認] 行動済みフラグは本人に付いたまま */
 export function swapMembers(prev: BattleState, aId: string, bId: string): BattleState {
+  const s = swapMembersCore(prev, aId, bId);
+  record(prev, s, null, `入れ替え: ${prev.members.find((x) => x.id === aId)?.name} ⇔ ${prev.members.find((x) => x.id === bId)?.name}`);
+  return s;
+}
+
+/** 前衛と後衛の入れ替え(2人の位置を交換する)。[要確認] 行動済みフラグは本人に付いたまま */
+function swapMembersCore(prev: BattleState, aId: string, bId: string): BattleState {
   const s = cloneState(prev);
   const i = s.members.findIndex((m) => m.id === aId);
   const j = s.members.findIndex((m) => m.id === bId);
@@ -1067,8 +1147,14 @@ export function swapMembers(prev: BattleState, aId: string, bId: string): Battle
   return s;
 }
 
-/** 左(delta=-1)または右(+1)の隣と入れ替える。0〜2番目が前衛、3〜5番目が後衛。並び順は行動順にもなる */
 export function moveMember(prev: BattleState, id: string, delta: -1 | 1): BattleState {
+  const s = moveMemberCore(prev, id, delta);
+  record(prev, s, id, delta < 0 ? '位置を前へ' : '位置を後ろへ');
+  return s;
+}
+
+/** 左(delta=-1)または右(+1)の隣と入れ替える。0〜2番目が前衛、3〜5番目が後衛。並び順は行動順にもなる */
+function moveMemberCore(prev: BattleState, id: string, delta: -1 | 1): BattleState {
   const i = prev.members.findIndex((m) => m.id === id);
   const j = i + delta;
   if (i < 0 || j < 0 || j >= prev.members.length) return prev;
@@ -1189,6 +1275,7 @@ export function runRound(prev: BattleState, plans: Plan[], enemyPlan: EnemyPlan,
       s = r.state;
       s.enemy.stat += down;
       taken = r.results;
+      record(s, s, null, `敵の攻撃: ${r.results.map((x) => `${x.name} -${x.damage}`).join(' / ')}`);
       if (s.tactics?.t === 'sync' && r.results.some((x) => x.damage > 0)) {
         s.gauge = syncDamaged(s.gauge ?? 0);
         if (s.gauge < 1000) s.syncBackOk = false;
@@ -1245,7 +1332,7 @@ export function enemyAttack(prev: BattleState, a: EnemyAttackAction): { state: B
       return { id: m.id, name: m.name, defStat, multiplier, fixedOne, damage: 0, dpDamage: 0, hpDamage: 0 };
     }
     // [仮定] 攻撃力ダウン・防御力アップは、被ダメージに (1-値) を掛ける
-    const cut = Math.max(0, 1 - s.enemy.pool.total('atkDown')) * Math.max(0, 1 - m.pool.total('defUp') - (m.orb?.defBoost ? 0.1 : 0));
+    const cut = Math.max(0, 1 - s.enemy.pool.total('atkDown')) * Math.max(0, 1 - m.pool.total('defUp') - (m.orb?.defBoost ? 0.1 : 0) - sealOf(s.members, s.seals, m.element).damageCut);
     const damage = fixedOne ? 1 : Math.max(1, Math.round(s.enemy.baseDamage * multiplier * a.power * cut));
     const dpDamage = Math.min(m.dp, damage);
     m.dp -= dpDamage;

@@ -1,3 +1,4 @@
+import { parseStateText } from './stateRules.ts';
 /**
  * アビリティ・スキル効果文の構造化。
  * 「S_A一覧」の効果テキストから、シミュレータが実行できる効果(SP・ODゲージ・攻撃バフなど)を取り出す。
@@ -20,6 +21,7 @@ export type Trigger =
   | 'cast'; // スキルを使ったとき(スキル本文の効果)
 
 export interface Cond {
+  allShimobe?: boolean; // 味方全体がしもべ状態
   dpHalf?: boolean; // DPが50%以上
   epAtLeast?: number;
   utahime?: boolean; // 歌姫の加護状態のとき
@@ -76,6 +78,8 @@ export type AbilityEffect = { trigger: Trigger; cond: Cond; ambiguous?: boolean;
   | { kind: 'survive' } // サバイブストラテジー
   | { kind: 'gear' } // ギアスロット: 他の味方のDP-3%、自身のEP+2
   | { kind: 'shadow'; count: number } // 自身に影分身
+  | { kind: 'giveState'; state: 'shimobe' | 'motivation' | 'omen' | 'seal'; element?: string }
+  | { kind: 'stateSp'; state: 'shimobe' | 'motivation' } // 該当する状態の味方のSP+1
 );
 
 /** 判別共用体の各メンバーから、指定のキーを取り除く(Omit は共用体をつぶしてしまうため) */
@@ -362,6 +366,8 @@ export function parseEffectText(text: string, defaultTrigger: Trigger = 'passive
   if (/^ターン開始時自身のSPが20以上のとき、自身のSP-3。自身を除く味方全体のSP\+1/.test(text.trim())) {
     return { effects: [{ kind: 'survive', trigger: 'turnStart', cond: {} } as AbilityEffect], unparsed: [] };
   }
+  const stateFx = parseStateText(text);
+  if (stateFx) return { effects: stateFx, unparsed: [] };
   const ctx: Ctx = {};
   const clauses = text.split(/[。]|(?<=[^\d])、さらに/).map((s) => s.trim()).filter(Boolean);
   for (const cl of clauses) {

@@ -56,6 +56,11 @@ export function applyConfirmed(cat: Catalog): void {
     if (hit) { r.sp = hit[1]; r.spEquiv ||= hit[1]; r.spDerived = false; }
     if (r.name.startsWith('螳螂之斧') || r.name === 'かき鳴らせキラーチューン') r.minSp = 0;
   }
+  // しもべを付与するだけのスキル(S&A一覧の消費SP)
+  for (const [name, sp] of [['魔王の御前', 4], ['なかまをふやすおどり', 6]] as const) {
+    if (skills.has(name)) continue;
+    skills.set(name, { name, sp, spEquiv: sp, weapon: null, element: null, target: null, hits: 0, note: null, hitWeights: [], allyPick: name === '魔王の御前', user: name === '魔王の御前' ? '山脇・ボン・イヴァール' : '豊後弥生' });
+  }
   const once = skills.get('恍惚のヴァージンロード');
   if (once) { once.usesMax = 1; once.usesLimited = true; }
   const ogya = skills.get('バウンシー・ブルーミー');
