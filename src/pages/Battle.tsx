@@ -7,6 +7,8 @@ import {
 import { resonanceEffects, resonanceList, spToOd, attackUsesBonus } from '../engine/resonance.ts';
 import { MOTIVATION } from '../engine/states.ts';
 import { scopeOf } from '../engine/targets.ts';
+import PartySets from './PartySets.tsx';
+import type { PartySet } from './PartySets.tsx';
 import PartyBoard from './PartyBoard.tsx';
 import Records from './Records.tsx';
 import { resonanceMatch } from '../resonanceMatch.ts';
@@ -162,6 +164,25 @@ export default function Battle({ settings, onPartyChange }: Props) {
     setEnemyMax({ dp: customEnemy.dp, hp: customEnemy.hp });
   };
 
+  // 編成セットを呼び出すと戦闘は最初から。敵と戦闘の設定は今のものを引き継ぐ
+  const loadParty = (set: PartySet) => guard(() => {
+    if (state.records?.length && !window.confirm('今の戦闘を終了して、この編成で始め直しますか')) return;
+    const s = syncSettings(emptyBattle(), settings);
+    s.enemy = { ...cloneState(state).enemy, dp: enemyMax.dp, hp: enemyMax.hp, destruction: 1 };
+    s.enemy.pool = emptyBattle().enemy.pool;
+    s.config = { ...state.config };
+    s.members = set.slots.map((slot, i) => {
+      const m = syncSettings({ ...s, members: [blankMember(`m${i + 1}`, slot.name)] }, settings).members[0];
+      if (slot.character) setCharacter(m, slot.character, settings, slotLabel(i));
+      if (slot.styleId) setStyle(m, slot.styleId, settings);
+      m.resonance = slot.resonance;
+      m.orb = slot.orb;
+      return m;
+    });
+    setState(set.tactics ? setTactics(s, set.tactics) : s);
+    setHistory([]); setRound(null); setPlans({}); setError(''); setCasterId('m1');
+  });
+
   // ── 敵 ──
   const applyCustomTo = (s: BattleState, c: CustomEnemy) => {
     s.enemy = { ...s.enemy, name: c.name, stat: c.stat, dp: c.dp, hp: c.hp, dr: c.dr, destructionCap: c.destructionCap, destruction: 1,
@@ -268,6 +289,11 @@ export default function Battle({ settings, onPartyChange }: Props) {
         <button disabled={!history.length} onClick={undo}>ひとつ戻す</button>
         <button onClick={() => setShowRecords((v) => !v)}>{showRecords ? '行動記録を閉じる' : `行動記録・保存(${state.records?.length ?? 0})`}</button>
       </div>
+
+      <PartySets
+        current={{ slots: state.members.map((m) => ({ name: m.name, character: m.character ?? null, styleId: m.styleId ?? null, resonance: m.resonance, orb: m.orb })), tactics: state.tactics }}
+        onLoad={loadParty}
+      />
 
       {showRecords && (
         <Records
