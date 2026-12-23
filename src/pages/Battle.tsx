@@ -7,6 +7,7 @@ import {
 import { resonanceEffects, resonanceList, spToOd, attackUsesBonus } from '../engine/resonance.ts';
 import { MOTIVATION } from '../engine/states.ts';
 import { scopeOf } from '../engine/targets.ts';
+import PartyBoard from './PartyBoard.tsx';
 import Records from './Records.tsx';
 import { resonanceMatch } from '../resonanceMatch.ts';
 import { MODE_OWNER, activateMode, deactivateMode, setTactics } from '../engine/battle.ts';
@@ -208,7 +209,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
   }, [query, onlyUser, caster?.character, casterIdx]);
   const picked = catalog.skills.get(skillName);
   const odMax = maxOdLevel(state.od.gauge);
-  const needsAlly = !!(picked && !picked.orb && catalog.grants.get(picked.name)?.some((g) => g.side !== 'enemy' && scopeOf(picked.name, g.icon) === 'single')) || !!picked?.orb?.ally || !!picked?.allyPick || /ごきげんダンス/.test(picked?.name ?? '') || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
+  const needsAlly = !!(picked && !picked.orb && catalog.grants.get(picked.name)?.some((g) => g.side !== 'enemy' && ['single', 'selfSingle'].includes(scopeOf(picked.name, g.icon) ?? ''))) || !!picked?.orb?.ally || !!picked?.allyPick || /ごきげんダンス/.test(picked?.name ?? '') || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
 
   // ── 行動の予定 ──
   const nextUnplanned = (afterId: string) => {
@@ -305,6 +306,209 @@ export default function Battle({ settings, onPartyChange }: Props) {
       </section>
 
       {error && <p className="error" role="alert">{error}</p>}
+
+      <section className="turn-panel" aria-label="このターンの行動">
+        <PartyBoard
+          members={state.members.map((m, i) => ({ id: m.id, slot: slotLabel(i), name: m.name, sp: m.sp, front: i < FRONT_SIZE, down: m.hp <= 0, planned: !!plans[m.id], action: plans[m.id] ? planLabel(plans[m.id]) : i < FRONT_SIZE ? '未選択' : '後衛' }))}
+          selected={casterId}
+          onSelect={setCasterId}
+          onSwap={(x, y) => guard(() => commit(swapMembers(state, x, y)))}
+        />
+          {state.members.map((m) => {
+            const t = (Object.keys(MODE_OWNER) as (keyof typeof MODE_OWNER)[]).find((k) => MODE_OWNER[k] === m.character);
+            const run = (el?: string) => { try { commit(activateMode(state, m.id, t!, el)); } catch (e) { setError((e as Error).message); } };
+            const badges = [
+              m.extra && '追加ターン', m.extraQ && `追加ターン予約×${m.extraQ}`, m.stun && '行動不能',
+              m.shadow && `影分身×${m.shadow}`, m.ogya && `オギャり 残${m.ogya}T`, m.ouka && '桜花の矢', (m.shimobe || m.resonance?.name === '忠義') && 'しもべ', m.motivation && `やる気:${m.motivation}`, m.omen && (m.omen === 'strong' ? '吉兆強化' : '吉兆'), ...(state.seals ?? []).filter((e) => m.element?.includes(e)).map((e) => `${e}の印Lv${state.members.filter((x) => x.element?.includes(e)).length}`), m.utahime && `歌姫の加護 残${m.utahime}T`,
+              m.ep !== undefined && `EP${m.ep}`, m.tokens && `トークン${m.tokens}`, m.morale > 0 && `士気Lv${m.morale}`,
+              m.mode && `${{ kishin: '鬼神', botsunyu: `没入(${m.mode.element ?? ''})`, kamui: '神威' }[m.mode.t]}${m.mode.turns ? ` 残${m.mode.turns}T` : ''}`,
+            ].filter(Boolean) as string[];
+            if (!t && !badges.length) return null;
+            return (
+              <div key={m.id}>
+                {m.name}{badges.map((b) => <span key={b} style={{ marginLeft: 6, padding: '0 6px', border: '1px solid currentColor', borderRadius: 8, fontSize: '0.8em' }}>{b}</span>)}{' '}
+                {t && m.mode && <button onClick={() => commit(deactivateMode(state, m.id))}>解除(OFF)</button>}
+                {t === 'kishin' && <button onClick={() => run()}>鬼神化</button>}
+                {t === 'botsunyu' && ['雷', '光', '闇'].map((el) => <button key={el} onClick={() => run(el)}>没入({el})</button>)}
+                {t === 'kamui' && <><label>トークン<input type="number" min={0} max={10} value={m.tokens ?? 0} onChange={(e) => commit({ ...state, members: state.members.map((x) => (x.id === m.id ? { ...x, tokens: Number(e.target.value) } : x)) })} /></label><button onClick={() => run()}>神威化</button></>}
+              </div>
+            );
+          })}
+
+          <div className="card">
+            <h3>{caster ? `${caster.name}の行動を選ぶ` : '行動を選ぶ'}</h3>
+            {casterIdx >= FRONT_SIZE && <p className="note">後衛は行動できません。「追撃でのみ発動可能」なスキル(ネコジェット・シャテキなど)だけ、後衛でも選べます。</p>}
+            <div className="row">
+              <label className="grow">スキルを探す
+                <input value={query} placeholder="スキル名・使用者名の一部" onChange={(e) => setQuery(e.target.value)} />
+              </label>
+              <label className="check"><input type="checkbox" checked={onlyUser} onChange={(e) => setOnlyUser(e.target.checked)} />使用者のスキルだけ</label>
+            </div>
+            <select size={8} className="skill-list" value={skillName} aria-label="スキル一覧" onChange={(e) => setSkillName(e.target.value)}>
+              {skills.map((s) => (
+                <option key={s.name} value={s.name}>{s.name}　SP{s.sp}{s.spDerived ? '(推定)' : ''}{s.hitWeights.length ? `　${s.hits}hit` : ''}</option>
+              ))}
+              {!skills.some((s) => s.name === skillName) && picked && casterIdx < FRONT_SIZE && <option value={picked.name}>{picked.name}　SP{picked.sp}</option>}
+            </select>
+            {picked && (
+              <p className="note">
+                {picked.user ?? '使用者不明'}　消費SP {picked.sp}{picked.spDerived ? '(閾値からの推定値)' : `(相当値 ${picked.spEquiv})`}
+                {picked.note && picked.note !== 'なし' ? `　${picked.note}` : ''}
+                {(catalog.grants.get(picked.name) ?? []).length > 0 && `　付与: ${(catalog.grants.get(picked.name) ?? []).map((g) => LABEL[g.icon] ?? g.icon).join('・')}`}
+                {picked.effects && picked.effects.length > 0 && '　SP・ODゲージの効果あり'}
+                {picked.minSp !== undefined && `　SP${picked.minSp}以上で使用可`}
+                {picked.usesMax !== undefined && `　使用回数${picked.usesMax}回まで`}
+                {picked.hitWeights.length === 0 && '　攻撃を伴わない(攻撃より先に発動)'}
+              </p>
+            )}
+            {caster && (
+              <div className="row">
+                {([['defBoost', 'ディフェンスブースト'], ['limiter', 'ダメージリミッター']] as const).map(([k, label]) => (
+                  <label key={k} className="check"><input type="checkbox" checked={!!caster.orb?.[k]} onChange={(e) => edit((s) => { const x = s.members.find((y) => y.id === caster.id)!; x.orb = { ...x.orb, [k]: e.target.checked }; })} />{label}</label>
+                ))}
+              </div>
+            )}
+            {caster && (
+              <div className="row">
+                <label>共鳴(サポート枠)
+                  <select value={caster.resonance?.name ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.resonance = e.target.value ? { name: e.target.value, level: caster.resonance?.level ?? 0 } : undefined; })}>
+                    <option value="">なし</option>
+                    {resonanceList.map((r) => { const v = { name: r.name, level: 0 }; return <option key={r.name} value={r.name}>{r.name}{r.name === '忠義' || resonanceEffects(v).length || spToOd(v) || attackUsesBonus(v) ? '' : '(効果は未反映)'}</option>; })}
+                  </select>
+                </label>
+                {caster.resonance && <label>凸<Num value={caster.resonance.level} onChange={(v) => edit((s) => { s.members.find((y) => y.id === caster.id)!.resonance = { name: caster.resonance!.name, level: Math.max(0, Math.min(4, Math.round(v))) }; })} width={48} /></label>}
+              </div>
+            )}
+            {caster?.resonance && (() => {
+              const res = caster.resonance!;
+              const info = resonanceMatch(res.name, caster.element ?? null);
+              const elements = info.holders.map((h) => `${h.label}: ${h.element ?? '不明'}`).join(' / ');
+              return (
+                <div>
+                  <p>効果({res.level ? `${res.level}凸` : '無凸'}): {resonanceList.find((r) => r.name === res.name)?.levels[res.level]}</p>
+                  {info.status === 'ok' && <p>属性一致: {info.matched.map((h) => h.label).join(' / ')}</p>}
+                  {info.status === 'ng' && <p className="error">⚠ 属性が一致しません(本体: {caster.element} / {elements})</p>}
+                  {info.status === 'unknown' && <p>属性を確認できません(本体のスタイルを選んでください)</p>}
+                </div>
+              );
+            })()}
+            {caster && (
+              <div className="row">
+                <label className="check"><input type="checkbox" checked={!!caster.shimobe} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.shimobe = e.target.checked; })} />しもべ</label>
+                <label>やる気
+                  <select value={caster.motivation ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.motivation = (e.target.value || undefined) as keyof typeof MOTIVATION | undefined; })}>
+                    <option value="">なし</option>
+                    {Object.keys(MOTIVATION).map((k) => <option key={k}>{k}</option>)}
+                  </select>
+                </label>
+                <label>吉兆
+                  <select value={caster.omen ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.omen = (e.target.value || undefined) as 'normal' | 'strong' | undefined; })}>
+                    <option value="">なし</option><option value="normal">吉兆</option><option value="strong">吉兆強化</option>
+                  </select>
+                </label>
+              </div>
+            )}
+            {caster && picked?.stages && <p>今回は{(caster.uses[picked.name] ?? 0) + 1}回目の効果になります</p>}
+            {needsAlly && (
+              <div className="row">
+                <label>対象の味方
+                  <select value={allyId} onChange={(e) => setAllyId(e.target.value)}>
+                    <option value="">(選んでください)</option>
+                    {state.members.map((m, i) => <option key={m.id} value={m.id}>{slotLabel(i)} {m.name}(SP{m.sp})</option>)}
+                  </select>
+                </label>
+              </div>
+            )}
+            <div className="row">
+              <label>スキルLv<Num value={skillLevel} onChange={(v) => setSkillLevel(Math.max(1, Math.min(10, v)))} width={64} /></label>
+              <label>宝珠強化<Num value={orbEnhance} onChange={(v) => setOrbEnhance(Math.max(0, Math.min(5, v)))} width={64} /></label>
+              <label className="check"><input type="checkbox" checked={crit} onChange={(e) => setCrit(e.target.checked)} />クリティカル</label>
+              <label className="check" title="「敵の防御力を下げ攻撃」型ならオン。「攻撃し、さらに下げる」型ならオフ"><input type="checkbox" checked={debuffFirst} onChange={(e) => setDebuffFirst(e.target.checked)} />デバフを攻撃の前に処理</label>
+            </div>
+            <div className="row">
+              <button className="primary" disabled={!caster} onClick={planSkill}>{caster ? `${caster.name}の行動にする` : '行動にする'}</button>
+              <button disabled={!caster || casterIdx >= FRONT_SIZE} onClick={() => caster && setPlan({ casterId: caster.id, kind: 'normal', odAfter: plans[caster.id]?.odAfter })} title="ダメージ計算は未対応。ODゲージ+7.5%">通常攻撃にする</button>
+              <button disabled={!caster} onClick={() => caster && setPlan({ casterId: caster.id, kind: 'pass' })}>行動しない</button>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>2. 行動順を確かめて、行動開始</h3>
+            <p className="note">上の行動欄の左から順に行動します。攻撃を伴わないスキルは、ダメージを与える行動より先に発動します。並び順と前衛・後衛は、行動開始まで、上の行動欄でドラッグか「入れ替え」で変えられます。</p>
+            {planList.length === 0 ? <p className="empty">まだ行動が選ばれていません</p> : (
+              <div className="scroll-x"><table className="hits order">
+                <thead><tr><th>順</th><th>キャラ</th><th>行動</th><th></th><th>ODを割り込ませる</th><th></th></tr></thead>
+                <tbody>
+                  {[...ordered, ...planList.filter((p) => p.kind === 'pass')].map((p, n) => {
+                    const idx = state.members.findIndex((m) => m.id === p.casterId);
+                    const m = state.members[idx];
+                    const back = idx >= FRONT_SIZE && !(p.skill && catalog.skills.get(p.skill)?.allowBack);
+                    return (
+                      <tr key={p.casterId} className={back ? 'bad' : ''}>
+                        <td>{p.kind === 'pass' ? '—' : n + 1}</td>
+                        <td>{slotLabel(idx)} {m?.name}</td>
+                        <td>{planLabel(p)}{back && <small className="warn">　後衛のため実行できません</small>}</td>
+                        <td>{p.kind === 'pass' ? '' : isSupport(p) ? <span className="pill ok">先行</span> : ''}</td>
+                        <td>
+                          {p.kind !== 'pass' && (
+                            <select aria-label={`${m?.name}の行動のあとのOD`} value={p.odAfter ?? 0} disabled={state.od.active}
+                              onChange={(e) => setPlans((cur) => ({ ...cur, [p.casterId]: { ...p, odAfter: (Number(e.target.value) || undefined) as 1 | 2 | 3 | undefined } }))}>
+                              <option value={0}>なし</option>
+                              {[1, 2, 3].map((lv) => <option key={lv} value={lv} disabled={odMax < lv}>OD{lv}</option>)}
+                            </select>
+                          )}
+                        </td>
+                        <td><button className="ghost" onClick={() => clearPlan(p.casterId)}>取り消す</button></td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table></div>
+            )}
+            {!state.od.active && (
+              <div className="enemy-plan">
+                <b>敵の行動</b>
+                <label className="check"><input type="checkbox" checked={enemyPlan.attack} onChange={(e) => setEnemyPlan({ ...enemyPlan, attack: e.target.checked })} />前衛を攻撃する</label>
+                {enemyPlan.attack && (
+                  <>
+                    <label>種類
+                      <select value={enemyPlan.kind} onChange={(e) => setEnemyPlan({ ...enemyPlan, kind: e.target.value as 'single' | 'all' })}>
+                        <option value="single">単体(前衛の1人)</option>
+                        <option value="all">全体(前衛3人)</option>
+                      </select>
+                    </label>
+                    {enemyPlan.kind === 'single' && (
+                      <label>対象
+                        <select value={enemyPlan.targetId ?? ''} onChange={(e) => setEnemyPlan({ ...enemyPlan, targetId: e.target.value })}>
+                          {front.map((m, i) => <option key={m.id} value={m.id}>{slotLabel(i)} {m.name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <label>攻撃倍率<Num value={enemyPlan.power} step={0.1} width={72} onChange={(v) => setEnemyPlan({ ...enemyPlan, power: v })} /></label>
+                  </>
+                )}
+              </div>
+            )}
+            <div className="row">
+              <button className="primary" disabled={needPlan.length > 0 || (!state.od.active && !state.turnStarted)} onClick={startRound}>行動開始</button>
+              {!state.od.active && !state.turnStarted && <span className="note">先に上の「ターン開始」を押してください(SPが回復します)</span>}
+              {needPlan.length > 0 && <span className="note">行動が未選択: {needPlan.map((m) => m.name).join('、')}</span>}
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="row">
+              <b>OD発動(行動前)</b>
+              {[1, 2, 3].map((lv) => (
+                <button key={lv} disabled={state.od.active || !state.turnStarted || odMax < lv} onClick={() => guard(() => { commit(activateOd(state, false, lv as 1 | 2 | 3)); setPlans({}); })}>
+                  OD{lv}　−{lv * 100}%
+                </button>
+              ))}
+            </div>
+            <p className="note">行動前に発動すると、前衛が追加で行動でき(「行動開始」を1回押すごとに1行動ターン)、終わるともう一度通常の行動選択に戻ります。行動の途中で割り込ませたいときは、上の表の「ODを割り込ませる」で選びます(その行動のあとに発動し、残りの味方の行動は行われず、OD後に敵が行動します)。</p>
+          </div>
+
+      </section>
 
       <main className="cols">
         {/* ── 編成 ── */}
@@ -403,211 +607,8 @@ export default function Battle({ settings, onPartyChange }: Props) {
 
 
         {/* ── 行動・結果 ── */}
-        <section className="col center" aria-label="行動と結果">
-          <h2>行動 <small className="turn-hint">{state.od.active ? `OD${state.od.level}の追加行動(残り${state.od.actionsLeft}) — 敵は行動せず、ターンも進みません` : `ターン${state.turn}`}</small></h2>
-          {state.members.map((m) => {
-            const t = (Object.keys(MODE_OWNER) as (keyof typeof MODE_OWNER)[]).find((k) => MODE_OWNER[k] === m.character);
-            const run = (el?: string) => { try { commit(activateMode(state, m.id, t!, el)); } catch (e) { setError((e as Error).message); } };
-            const badges = [
-              m.extra && '追加ターン', m.extraQ && `追加ターン予約×${m.extraQ}`, m.stun && '行動不能',
-              m.shadow && `影分身×${m.shadow}`, m.ogya && `オギャり 残${m.ogya}T`, (m.shimobe || m.resonance?.name === '忠義') && 'しもべ', m.motivation && `やる気:${m.motivation}`, m.omen && (m.omen === 'strong' ? '吉兆強化' : '吉兆'), ...(state.seals ?? []).filter((e) => m.element?.includes(e)).map((e) => `${e}の印Lv${state.members.filter((x) => x.element?.includes(e)).length}`), m.utahime && `歌姫の加護 残${m.utahime}T`,
-              m.ep !== undefined && `EP${m.ep}`, m.tokens && `トークン${m.tokens}`, m.morale > 0 && `士気Lv${m.morale}`,
-              m.mode && `${{ kishin: '鬼神', botsunyu: `没入(${m.mode.element ?? ''})`, kamui: '神威' }[m.mode.t]}${m.mode.turns ? ` 残${m.mode.turns}T` : ''}`,
-            ].filter(Boolean) as string[];
-            if (!t && !badges.length) return null;
-            return (
-              <div key={m.id}>
-                {m.name}{badges.map((b) => <span key={b} style={{ marginLeft: 6, padding: '0 6px', border: '1px solid currentColor', borderRadius: 8, fontSize: '0.8em' }}>{b}</span>)}{' '}
-                {t && m.mode && <button onClick={() => commit(deactivateMode(state, m.id))}>解除(OFF)</button>}
-                {t === 'kishin' && <button onClick={() => run()}>鬼神化</button>}
-                {t === 'botsunyu' && ['雷', '光', '闇'].map((el) => <button key={el} onClick={() => run(el)}>没入({el})</button>)}
-                {t === 'kamui' && <><label>トークン<input type="number" min={0} max={10} value={m.tokens ?? 0} onChange={(e) => commit({ ...state, members: state.members.map((x) => (x.id === m.id ? { ...x, tokens: Number(e.target.value) } : x)) })} /></label><button onClick={() => run()}>神威化</button></>}
-              </div>
-            );
-          })}
-
-          <div className="card">
-            <h3>1. 行動を選ぶ(前衛の全員)</h3>
-            <div className="actors" role="tablist" aria-label="行動を選ぶキャラ">
-              {state.members.map((m, i) => (
-                <button key={m.id} role="tab" aria-selected={m.id === casterId} disabled={m.hp <= 0}
-                  className={`actor ${m.id === casterId ? 'on' : ''} ${i >= FRONT_SIZE ? 'back' : ''}`} onClick={() => setCasterId(m.id)}>
-                  <small>{slotLabel(i)}　SP{m.sp}</small>
-                  {m.name}
-                  <em className={plans[m.id] ? 'set' : ''}>{plans[m.id] ? planLabel(plans[m.id]) : i < FRONT_SIZE ? '未選択' : '—'}</em>
-                </button>
-              ))}
-            </div>
-            {casterIdx >= FRONT_SIZE && <p className="note">後衛は行動できません。「追撃でのみ発動可能」なスキル(ネコジェット・シャテキなど)だけ、後衛でも選べます。</p>}
-            <div className="row">
-              <label className="grow">スキルを探す
-                <input value={query} placeholder="スキル名・使用者名の一部" onChange={(e) => setQuery(e.target.value)} />
-              </label>
-              <label className="check"><input type="checkbox" checked={onlyUser} onChange={(e) => setOnlyUser(e.target.checked)} />使用者のスキルだけ</label>
-            </div>
-            <select size={8} className="skill-list" value={skillName} aria-label="スキル一覧" onChange={(e) => setSkillName(e.target.value)}>
-              {skills.map((s) => (
-                <option key={s.name} value={s.name}>{s.name}　SP{s.sp}{s.spDerived ? '(推定)' : ''}{s.hitWeights.length ? `　${s.hits}hit` : ''}</option>
-              ))}
-              {!skills.some((s) => s.name === skillName) && picked && casterIdx < FRONT_SIZE && <option value={picked.name}>{picked.name}　SP{picked.sp}</option>}
-            </select>
-            {picked && (
-              <p className="note">
-                {picked.user ?? '使用者不明'}　消費SP {picked.sp}{picked.spDerived ? '(閾値からの推定値)' : `(相当値 ${picked.spEquiv})`}
-                {picked.note && picked.note !== 'なし' ? `　${picked.note}` : ''}
-                {(catalog.grants.get(picked.name) ?? []).length > 0 && `　付与: ${(catalog.grants.get(picked.name) ?? []).map((g) => LABEL[g.icon] ?? g.icon).join('・')}`}
-                {picked.effects && picked.effects.length > 0 && '　SP・ODゲージの効果あり'}
-                {picked.minSp !== undefined && `　SP${picked.minSp}以上で使用可`}
-                {picked.usesMax !== undefined && `　使用回数${picked.usesMax}回まで`}
-                {picked.hitWeights.length === 0 && '　攻撃を伴わない(攻撃より先に発動)'}
-              </p>
-            )}
-            {caster && (
-              <div className="row">
-                {([['defBoost', 'ディフェンスブースト'], ['limiter', 'ダメージリミッター']] as const).map(([k, label]) => (
-                  <label key={k} className="check"><input type="checkbox" checked={!!caster.orb?.[k]} onChange={(e) => edit((s) => { const x = s.members.find((y) => y.id === caster.id)!; x.orb = { ...x.orb, [k]: e.target.checked }; })} />{label}</label>
-                ))}
-              </div>
-            )}
-            {caster && (
-              <div className="row">
-                <label>共鳴(サポート枠)
-                  <select value={caster.resonance?.name ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.resonance = e.target.value ? { name: e.target.value, level: caster.resonance?.level ?? 0 } : undefined; })}>
-                    <option value="">なし</option>
-                    {resonanceList.map((r) => { const v = { name: r.name, level: 0 }; return <option key={r.name} value={r.name}>{r.name}{r.name === '忠義' || resonanceEffects(v).length || spToOd(v) || attackUsesBonus(v) ? '' : '(効果は未反映)'}</option>; })}
-                  </select>
-                </label>
-                {caster.resonance && <label>凸<Num value={caster.resonance.level} onChange={(v) => edit((s) => { s.members.find((y) => y.id === caster.id)!.resonance = { name: caster.resonance!.name, level: Math.max(0, Math.min(4, Math.round(v))) }; })} width={48} /></label>}
-              </div>
-            )}
-            {caster?.resonance && (() => {
-              const res = caster.resonance!;
-              const info = resonanceMatch(res.name, caster.element ?? null);
-              const elements = info.holders.map((h) => `${h.label}: ${h.element ?? '不明'}`).join(' / ');
-              return (
-                <div>
-                  <p>効果({res.level ? `${res.level}凸` : '無凸'}): {resonanceList.find((r) => r.name === res.name)?.levels[res.level]}</p>
-                  {info.status === 'ok' && <p>属性一致: {info.matched.map((h) => h.label).join(' / ')}</p>}
-                  {info.status === 'ng' && <p className="error">⚠ 属性が一致しません(本体: {caster.element} / {elements})</p>}
-                  {info.status === 'unknown' && <p>属性を確認できません(本体のスタイルを選んでください)</p>}
-                </div>
-              );
-            })()}
-            {caster && (
-              <div className="row">
-                <label className="check"><input type="checkbox" checked={!!caster.shimobe} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.shimobe = e.target.checked; })} />しもべ</label>
-                <label>やる気
-                  <select value={caster.motivation ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.motivation = (e.target.value || undefined) as keyof typeof MOTIVATION | undefined; })}>
-                    <option value="">なし</option>
-                    {Object.keys(MOTIVATION).map((k) => <option key={k}>{k}</option>)}
-                  </select>
-                </label>
-                <label>吉兆
-                  <select value={caster.omen ?? ''} onChange={(e) => edit((s) => { s.members.find((y) => y.id === caster.id)!.omen = (e.target.value || undefined) as 'normal' | 'strong' | undefined; })}>
-                    <option value="">なし</option><option value="normal">吉兆</option><option value="strong">吉兆強化</option>
-                  </select>
-                </label>
-              </div>
-            )}
-            {needsAlly && (
-              <div className="row">
-                <label>対象の味方
-                  <select value={allyId} onChange={(e) => setAllyId(e.target.value)}>
-                    <option value="">(選んでください)</option>
-                    {state.members.map((m, i) => <option key={m.id} value={m.id}>{slotLabel(i)} {m.name}(SP{m.sp})</option>)}
-                  </select>
-                </label>
-              </div>
-            )}
-            <div className="row">
-              <label>スキルLv<Num value={skillLevel} onChange={(v) => setSkillLevel(Math.max(1, Math.min(10, v)))} width={64} /></label>
-              <label>宝珠強化<Num value={orbEnhance} onChange={(v) => setOrbEnhance(Math.max(0, Math.min(5, v)))} width={64} /></label>
-              <label className="check"><input type="checkbox" checked={crit} onChange={(e) => setCrit(e.target.checked)} />クリティカル</label>
-              <label className="check" title="「敵の防御力を下げ攻撃」型ならオン。「攻撃し、さらに下げる」型ならオフ"><input type="checkbox" checked={debuffFirst} onChange={(e) => setDebuffFirst(e.target.checked)} />デバフを攻撃の前に処理</label>
-            </div>
-            <div className="row">
-              <button className="primary" disabled={!caster} onClick={planSkill}>{caster ? `${caster.name}の行動にする` : '行動にする'}</button>
-              <button disabled={!caster || casterIdx >= FRONT_SIZE} onClick={() => caster && setPlan({ casterId: caster.id, kind: 'normal', odAfter: plans[caster.id]?.odAfter })} title="ダメージ計算は未対応。ODゲージ+7.5%">通常攻撃にする</button>
-              <button disabled={!caster} onClick={() => caster && setPlan({ casterId: caster.id, kind: 'pass' })}>行動しない</button>
-            </div>
-          </div>
-
-          <div className="card">
-            <h3>2. 行動順を確かめて、行動開始</h3>
-            <p className="note">並び順(編成の左から)で行動します。攻撃を伴わないスキルは、ダメージを与える行動より先に発動します。並び順と前衛・後衛は、行動開始まで編成の矢印で変えられます。</p>
-            {planList.length === 0 ? <p className="empty">まだ行動が選ばれていません</p> : (
-              <table className="hits order">
-                <thead><tr><th>順</th><th>キャラ</th><th>行動</th><th></th><th>ODを割り込ませる</th><th></th></tr></thead>
-                <tbody>
-                  {[...ordered, ...planList.filter((p) => p.kind === 'pass')].map((p, n) => {
-                    const idx = state.members.findIndex((m) => m.id === p.casterId);
-                    const m = state.members[idx];
-                    const back = idx >= FRONT_SIZE && !(p.skill && catalog.skills.get(p.skill)?.allowBack);
-                    return (
-                      <tr key={p.casterId} className={back ? 'bad' : ''}>
-                        <td>{p.kind === 'pass' ? '—' : n + 1}</td>
-                        <td>{slotLabel(idx)} {m?.name}</td>
-                        <td>{planLabel(p)}{back && <small className="warn">　後衛のため実行できません</small>}</td>
-                        <td>{p.kind === 'pass' ? '' : isSupport(p) ? <span className="pill ok">先行</span> : ''}</td>
-                        <td>
-                          {p.kind !== 'pass' && (
-                            <select aria-label={`${m?.name}の行動のあとのOD`} value={p.odAfter ?? 0} disabled={state.od.active}
-                              onChange={(e) => setPlans((cur) => ({ ...cur, [p.casterId]: { ...p, odAfter: (Number(e.target.value) || undefined) as 1 | 2 | 3 | undefined } }))}>
-                              <option value={0}>なし</option>
-                              {[1, 2, 3].map((lv) => <option key={lv} value={lv} disabled={odMax < lv}>OD{lv}</option>)}
-                            </select>
-                          )}
-                        </td>
-                        <td><button className="ghost" onClick={() => clearPlan(p.casterId)}>取り消す</button></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-            {!state.od.active && (
-              <div className="enemy-plan">
-                <b>敵の行動</b>
-                <label className="check"><input type="checkbox" checked={enemyPlan.attack} onChange={(e) => setEnemyPlan({ ...enemyPlan, attack: e.target.checked })} />前衛を攻撃する</label>
-                {enemyPlan.attack && (
-                  <>
-                    <label>種類
-                      <select value={enemyPlan.kind} onChange={(e) => setEnemyPlan({ ...enemyPlan, kind: e.target.value as 'single' | 'all' })}>
-                        <option value="single">単体(前衛の1人)</option>
-                        <option value="all">全体(前衛3人)</option>
-                      </select>
-                    </label>
-                    {enemyPlan.kind === 'single' && (
-                      <label>対象
-                        <select value={enemyPlan.targetId ?? ''} onChange={(e) => setEnemyPlan({ ...enemyPlan, targetId: e.target.value })}>
-                          {front.map((m, i) => <option key={m.id} value={m.id}>{slotLabel(i)} {m.name}</option>)}
-                        </select>
-                      </label>
-                    )}
-                    <label>攻撃倍率<Num value={enemyPlan.power} step={0.1} width={72} onChange={(v) => setEnemyPlan({ ...enemyPlan, power: v })} /></label>
-                  </>
-                )}
-              </div>
-            )}
-            <div className="row">
-              <button className="primary" disabled={needPlan.length > 0 || (!state.od.active && !state.turnStarted)} onClick={startRound}>行動開始</button>
-              {!state.od.active && !state.turnStarted && <span className="note">先に上の「ターン開始」を押してください(SPが回復します)</span>}
-              {needPlan.length > 0 && <span className="note">行動が未選択: {needPlan.map((m) => m.name).join('、')}</span>}
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="row">
-              <b>OD発動(行動前)</b>
-              {[1, 2, 3].map((lv) => (
-                <button key={lv} disabled={state.od.active || !state.turnStarted || odMax < lv} onClick={() => guard(() => { commit(activateOd(state, false, lv as 1 | 2 | 3)); setPlans({}); })}>
-                  OD{lv}　−{lv * 100}%
-                </button>
-              ))}
-            </div>
-            <p className="note">行動前に発動すると、前衛が追加で行動でき(「行動開始」を1回押すごとに1行動ターン)、終わるともう一度通常の行動選択に戻ります。行動の途中で割り込ませたいときは、上の表の「ODを割り込ませる」で選びます(その行動のあとに発動し、残りの味方の行動は行われず、OD後に敵が行動します)。</p>
-          </div>
-
+        <section className="col center" aria-label="結果">
+          <h2>結果 <small className="turn-hint">{state.od.active ? `OD${state.od.level}の追加行動(残り${state.od.actionsLeft}) — 敵は行動せず、ターンも進みません` : `ターン${state.turn}`}</small></h2>
           {round && (
             <div className="card result" aria-live="polite">
               <h3>ターン{round.turn}の行動結果{round.turnEnded ? '' : '(まだ続きます)'}</h3>

@@ -317,3 +317,26 @@ table.order tr.bad td { color: var(--burn); }
 .result-entry { padding: 8px 0; border-top: 1px solid var(--line); }
 .result-entry:first-of-type { border-top: 0; }
 .slot, .badge { white-space: nowrap; }
+
+/* 上部の行動欄 */
+.turn-panel { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; min-width: 0; }
+.board { position: sticky; top: 0; z-index: 5; background: var(--fog); padding: 6px 0; }
+.board-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.board-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.slot-card { display: flex; flex-direction: column; align-items: stretch; text-align: left; gap: 2px; padding: 4px 8px 6px; line-height: 1.3; min-width: 0; min-height: 60px; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; border-top: 3px solid var(--buff); }
+.slot-card.back { border-top-color: var(--line); }
+.slot-card.on { box-shadow: 0 0 0 2px var(--burn); }
+.slot-card.from, .slot-card.over { outline: 3px dashed var(--burn); outline-offset: -3px; }
+.slot-card.dragging { opacity: 0.45; }
+.slot-card.down { opacity: 0.5; }
+.slot-card .slot-top { display: flex; flex-direction: row; flex-wrap: nowrap; position: static; justify-content: space-between; align-items: center; width: auto; margin: 0; padding: 0; border: 0; }
+.slot-card small { font-size: 11px; color: var(--muted); }
+.slot-card .grip { display: inline-block; touch-action: none; cursor: grab; font-size: 16px; line-height: 1; padding: 4px 2px 4px 12px; color: var(--muted); }
+.slot-card b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot-card em { font-style: normal; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot-card em.set { color: var(--buff); font-weight: 700; }
+.scroll-x { overflow-x: auto; }
+@media (max-width: 600px) {
+  .turn-panel select, .turn-panel input:not([type="checkbox"]) { font-size: 16px; max-width: 100%; }
+  .turn-panel .skill-list { width: 100%; }
+}

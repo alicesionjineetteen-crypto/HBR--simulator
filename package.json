@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types tests/engine.test.ts && node --experimental-strip-types tests/battle.test.ts && node --experimental-strip-types tests/abilities.test.ts && node --experimental-strip-types tests/states.test.ts && node --experimental-strip-types tests/orbs.test.ts && node --experimental-strip-types tests/resonance.test.ts && node --experimental-strip-types tests/record.test.ts && node --experimental-strip-types tests/teamstate.test.ts && node --experimental-strip-types tests/scaling.test.ts && node --experimental-strip-types tests/solo.test.ts && node --experimental-strip-types tests/merge.test.ts && node --experimental-strip-types tests/targets.test.ts"
+    "test": "node --experimental-strip-types tests/engine.test.ts && node --experimental-strip-types tests/battle.test.ts && node --experimental-strip-types tests/abilities.test.ts && node --experimental-strip-types tests/states.test.ts && node --experimental-strip-types tests/orbs.test.ts && node --experimental-strip-types tests/resonance.test.ts && node --experimental-strip-types tests/record.test.ts && node --experimental-strip-types tests/teamstate.test.ts && node --experimental-strip-types tests/scaling.test.ts && node --experimental-strip-types tests/solo.test.ts && node --experimental-strip-types tests/merge.test.ts && node --experimental-strip-types tests/targets.test.ts && node --experimental-strip-types tests/stages.test.ts"
   },
   "dependencies": {
     "react": "^18.3.1",

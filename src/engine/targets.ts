@@ -1,7 +1,7 @@
 /** スキルのバフが誰に付くかを効果文から読み取る */
 import { textOf } from './solo.ts';
 
-export type Scope = 'self' | 'all' | 'others' | 'front' | 'back' | 'selfFront' | 'single';
+export type Scope = 'self' | 'all' | 'others' | 'front' | 'back' | 'selfFront' | 'selfSingle' | 'single';
 
 const WORD: Record<string, RegExp> = {
   skillAtk: /(?:スキル)?攻撃力/, elemAtk: /属性[^、]*攻撃力/, charge: /チャージ|力を溜/, critRate: /(クリティカル|CRT)率/,
@@ -27,6 +27,8 @@ export function scopeOfText(text: string, icon: string): Scope | undefined {
 
 /** 文から読めないもの(ユーザー提供の表の効果文より)。名前は前方一致 */
 const GIVEN: [string, Scope][] = [
+  ['ルーイン・イリュージョン', 'front'],
+  ['恍惚のヴァージンロード', 'selfSingle'], ['ひらり落桜', 'self'], ['夜満ちる星天の帳', 'front'], ['エンジェルズ・レイ', 'self'], ['フレア・オブ・ディザスター', 'all'],
   ['第七計 無中生有', 'single'], ['クリャートヴァ[闇]', 'single'], ['【初回】ルーイン', 'front'], ['【2回目以降】ルーイン', 'front'],
   ['快感・スプリント', 'back'], ['宙舞うハイテンション+', 'all'], ['宙舞うハイテンション', 'front'],
   ...['ウィッシュカムトゥルー', 'エレガンス・シェル', 'かき鳴らせキラーチューン', 'チャーミングボイス', '小鳥たちへのシンフォニー', '進軍を照らす覇光', '召し上がれミラーシュカ', '饗宴アヌラーガ', 'サーブド・アメイジング', '感嘆必至のボナペティート', '熱々！', 'とっておきのティーパーティ', '大切なお届け物'].map((n): [string, Scope] => [n, 'all']),

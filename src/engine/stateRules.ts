@@ -18,6 +18,7 @@ export function parseStateText(text: string): AbilityEffect[] | null {
   if (/^行動開始時、好調以上の味方の数に応じて味方のスキル攻撃力上昇/.test(t)) return fx({ trigger: 'passive', kind: 'moodAtk' });
   if (/^行動開始時、前衛にいると敵の防御力を10%下げる$/.test(t)) return fx({ trigger: 'passive', cond: { front: true }, kind: 'enemyDef', amount: 0.1 });
   if (/^消費SP8以下のスキル使用時、自身のスキル攻撃力\+100%$/.test(t)) return fx({ trigger: 'passive', kind: 'lowSpAtk', amount: 1 });
+  if (/^(初戦|バトル)開始時、自身に桜花の矢を付与する$/.test(t)) return fx({ kind: 'giveState', state: 'ouka' });
   return null;
 }
 

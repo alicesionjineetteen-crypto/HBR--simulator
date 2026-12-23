@@ -61,6 +61,7 @@ export interface Stats {
 export interface SkillRec {
   orb?: OrbEffect; // オーブスキル
   scaling?: 'marine' | 'mega'; // 状況で性能が変わる
+  stages?: { from: number; key: string; rec: SkillRec; sp?: number; od?: number; comboL?: number; stun?: number }[]; // 使用回数ごとの効果
   allyPick?: boolean; // 味方単体を選ぶ
   epCost?: number;
   epGain?: number;
@@ -117,6 +118,7 @@ export interface Grant {
   fixed?: boolean; // 能力値に依存しない固定値(クリティカル威力・属性フィールドなど)
   onUse?: boolean; // 攻撃で消費する1回バフ
   solo?: boolean; // 単独発動
+  permanent?: boolean; // ターン永続
   keep?: boolean; // 攻撃しても消費せずターンで切れる
   turns?: number; // 持続ターン固定
   critBuff?: boolean; // クリティカル確率バフ(宝珠 4% → 2%)
@@ -132,7 +134,7 @@ function targetsOf(s: BattleState, m: Member, scope: Scope | undefined, allyId?:
   const i = (x: Member) => s.members.indexOf(x);
   const pick: Record<Scope, (x: Member) => boolean> = {
     self: (x) => x === m, all: () => true, others: (x) => x !== m, front: (x) => i(x) < FRONT_SIZE, back: (x) => i(x) >= FRONT_SIZE,
-    selfFront: (x) => x === m || i(x) < FRONT_SIZE, single: (x) => x.id === (allyId ?? m.id),
+    selfFront: (x) => x === m || i(x) < FRONT_SIZE, selfSingle: (x) => x === m || x.id === allyId, single: (x) => x.id === (allyId ?? m.id),
   };
   return s.members.filter(pick[scope ?? 'self']).map((x) => x.id);
 }
@@ -187,6 +189,7 @@ export interface Member {
   tokens?: number; // トークンは手入力
   resonance?: Resonance; // サポート枠の共鳴アビリティ
   ogya?: number; // オギャり状態の残りターン
+  ouka?: boolean; // 桜花の矢(1回): 攻撃力+50%、デバフ効果+20%。重複しない
   shimobe?: boolean;
   motivation?: keyof typeof MOTIVATION;
   turnMotivation?: keyof typeof MOTIVATION; // ターン開始時のやる気
@@ -514,11 +517,12 @@ function fire(
     }
     const who = fx.source ?? owner.name;
     if (fx.kind === 'giveState') {
-      if (fx.state === 'shimobe') owner.shimobe = true;
+      if (fx.state === 'ouka') owner.ouka = true;
+      else if (fx.state === 'shimobe') owner.shimobe = true;
       else if (fx.state === 'seal') s.seals = [...new Set([...(s.seals ?? []), fx.element!])];
       // やる気の初期値は抽選。普通にしておき、画面で変更する
       else s.members.forEach((x) => { if (fx.state === 'motivation') x.motivation ??= '普通'; else x.omen ??= 'normal'; });
-      notes.push(`${who}: ${fx.state === 'seal' ? `${fx.element}の印` : { shimobe: 'しもべ状態', motivation: 'やる気', omen: '吉兆' }[fx.state]}を付与`);
+      notes.push(`${who}: ${fx.state === 'seal' ? `${fx.element}の印` : { shimobe: 'しもべ状態', motivation: 'やる気', omen: '吉兆', ouka: '桜花の矢' }[fx.state]}を付与`);
       continue;
     }
     if (fx.kind === 'stateSp') {
@@ -764,11 +768,14 @@ export function useSkill(prev: BattleState, a: SkillAction, cat: Catalog): { sta
 function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state: BattleState; result: SkillResult } {
   const s = cloneState(prev);
   const m = find(s.members, a.casterId, 'member');
-  const baseRec = cat.skills.get(a.skill);
+  const listed = cat.skills.get(a.skill);
+  // 段階のあるスキルは、今回が何回目かで中身を選ぶ
+  const stage = listed?.stages && [...listed.stages].reverse().find((x) => x.from <= (m.uses[listed.name] ?? 0) + 1);
+  const baseRec = stage ? { ...stage.rec, name: listed!.name, sp: stage.sp ?? listed!.sp, usesMax: listed!.usesMax, stages: listed!.stages } : listed;
   const mode = s.members.find((x) => x.id === a.casterId)?.mode;
   const rec = baseRec && mode?.t === 'botsunyu' && baseRec.hitWeights.length ? { ...baseRec, element: mode.element! } : baseRec;
   if (!rec) throw new Error(`skill not found: ${a.skill}`);
-  const sc = scale(rec, { mood: m.motivation, turnMood: m.turnMotivation, shimobe: s.members.filter(isShimobe).length }, cat.grants.get(rec.name) ?? []);
+  const sc = scale(rec, { mood: m.motivation, turnMood: m.turnMotivation, shimobe: s.members.filter(isShimobe).length }, cat.grants.get(stage ? stage.key : rec.name) ?? []);
   const baseSp = rec.scaling ? sc.sp : (rec.shadowHalfSp && m.shadow) || (rec.extraHalfSp && m.extra) ? Math.ceil(rec.sp / 2) : rec.sp;
   const free = !!m.mode && !rec.epCost && !rec.tokenCost && !(m.mode.t === 'kishin' && rec.name.includes('トリニティ・ブレイジング'));
   const cost = free || rec.epCost || rec.tokenCost ? 0 : Math.max(0, baseSp - spCostReduction(s, m));
@@ -843,7 +850,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
       casterStats: st, enemyStat: enemyStatNow(), skillLevel: level, orbEnhance: orb,
       enhance: (g.kind === 'debuff' ? enhanceDebuff : enhanceBuff) + (g.icon === 'elemField' ? 0 : ab.effectBonus[g.icon] ?? 0)
         // 超越・ハイブーストの効果量+20%
-        + ((transcended(s, m) || synced(s, m)) && (g.kind === 'debuff' || g.icon === 'skillAtk') ? 0.2 : synced(s, m) && g.icon === 'elemAtk' ? 0.2 : 0),
+        + ((transcended(s, m) || synced(s, m)) && (g.kind === 'debuff' || g.icon === 'skillAtk') ? 0.2 : synced(s, m) && g.icon === 'elemAtk' ? 0.2 : 0) + (m.ouka && g.kind === 'debuff' ? 0.2 : 0),
     }) + (g.icon === 'elemField' ? ab.effectBonus.elemField ?? 0 : 0); // フィールドの強化は効果値に直接加算する
     const e = {
       id: `${a.skill}:${g.icon}:${s.turn}`, icon: g.icon, value, source: a.skill, element: g.element,
@@ -859,6 +866,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
         else if (CRIT.includes(g.icon)) Object.assign(e, { turns: null, onUse: true });
       }
     }
+    if (g.permanent) Object.assign(e, { turns: null, onUse: false });
     if (g.side === 'enemy') s.enemy.pool.add(e);
     else for (const id of a.buffTargets ?? (rec.orb ? [rec.orb.ally && a.allyTargetId ? a.allyTargetId : m.id] : targetsOf(s, m, scopeOf(rec.name, g.icon), a.allyTargetId))) find(s.members, id, 'member').pool.add({ ...e });
     applied.push({ icon: g.icon, value, side: g.side });
@@ -919,6 +927,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
       + (s.members.some((o) => abilitiesOf(o).some((f) => f.kind === 'moodAtk')) ? Math.min(0.3, s.members.filter((x) => moodLevel(x.motivation) >= 3 && x.motivation).length * 0.1) : 0)
       + (cost <= 8 ? abilitiesOf(m).reduce((n, f) => n + (f.kind === 'lowSpAtk' ? f.amount : 0), 0) : 0)
       + seal.skillDamage // 印Lv1(攻撃バフ枠への加算は仮定)
+      + (m.ouka ? 0.5 : 0) // 桜花の矢
       + (m.ogya ? 0.3 : 0) // オギャり(攻撃バフ枠への加算は仮定)
       // しもべ(共鳴:忠義): 弱点を突くとダメージ+40%、心眼と加算
       + (isShimobe(m) && (s.enemy.affinity[rec.weapon!] ?? 1) * (s.enemy.affinity[rec.element!] ?? 1) > 1 ? SHIMOBE_WEAK_BONUS : 0);
@@ -940,7 +949,7 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
     // 連撃: 種類(特大50%/大25%/中12%/小6%)ごとに追加ヒット数が決まる。種類不明の 'combo' は config.comboChunk で割る
     const combos = m.pool.combos();
     const comboByType = {
-      comboXL: combos.comboXL + (ab.combo.comboXL ?? 0), comboL: combos.comboL + (ab.combo.comboL ?? 0) + sc.comboL,
+      comboXL: combos.comboXL + (ab.combo.comboXL ?? 0), comboL: combos.comboL + (ab.combo.comboL ?? 0) + sc.comboL + (stage?.comboL ?? 0),
       comboM: combos.comboM + (ab.combo.comboM ?? 0), comboS: combos.comboS + (ab.combo.comboS ?? 0),
     };
     const chunks = comboHitWeights(comboByType);
@@ -1013,6 +1022,12 @@ function useSkillCore(prev: BattleState, a: SkillAction, cat: Catalog): { state:
   if (rec.name.includes('なかまをふやすおどり')) s.members.slice(FRONT_SIZE).forEach((x) => { x.shimobe = true; });
   if (rec.name.includes('オリゾン・スタートレイル')) s.members.forEach((x) => { if (x.element?.includes('火')) x.omen = 'strong'; });
   if (rec.name.includes('グランドスラム')) s.members.forEach((x) => { if (x.motivation) x.motivation = '絶好調'; });
+  // 味方のSP+5はスキルの効果として処理済み。自身の+5だけ足す
+  if (rec.name === '恍惚のヴァージンロード' && a.allyTargetId !== m.id) giveSp(m, 5);
+  if (rec.hitWeights.length || sc.grants.some((g) => g.kind === 'debuff')) m.ouka = false; // 桜花の矢を消費
+  if (rec.name === 'ひらり落桜') m.ouka = true;
+  if (stage?.od) { s.od.gauge = Math.min(300, s.od.gauge + stage.od); odGain += stage.od; notes.push(`ODゲージ+${stage.od}%`); }
+  if (stage?.stun) { m.stun = stage.stun + 1; notes.push(`行動不能(${stage.stun}ターン)`); } // 今のターン終了で1減る
   const spOthers = s.members.map((x) => x.sp);
   notes.push(...fire(s, m, castFx, 'cast', { allyId: a.allyTargetId, spNow: spBefore }));
   s.members.forEach((x, i) => { // 共鳴 Q.E.D: 他の味方のスキルでSPが上がった

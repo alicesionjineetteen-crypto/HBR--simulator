@@ -13,3 +13,11 @@ const atk = (skill: string, ally?: string) => useSkill(s, { casterId: 'a', skill
 assert.equal(atk('ガーデン・オブ・エデン'), '1111');
 assert.equal(atk('クリャートヴァ', 'b'), '0100');
 console.log('target tests passed');
+
+const v = useSkill(s, { casterId: 'a', skill: '恍惚のヴァージンロード', allyTargetId: 'c' }, cat).state;
+assert.deepEqual(v.members.map((m) => m.pool.total('skillAtk')), [1, 0, 1, 0]);
+const low = { ...s, members: s.members.map((m) => ({ ...m, sp: 12 })) };
+const w = useSkill(low, { casterId: 'a', skill: '恍惚のヴァージンロード', allyTargetId: 'c' }, cat).state;
+assert.deepEqual(w.members.map((m) => m.sp), [7, 12, 17, 12]);
+assert.ok(v.members[0].pool.list().active.every((e) => e.turns === null && !e.onUse));
+console.log('stage spec tests passed');

@@ -79,7 +79,7 @@ export type AbilityEffect = { trigger: Trigger; cond: Cond; ambiguous?: boolean;
   | { kind: 'survive' } // サバイブストラテジー
   | { kind: 'gear' } // ギアスロット: 他の味方のDP-3%、自身のEP+2
   | { kind: 'shadow'; count: number } // 自身に影分身
-  | { kind: 'giveState'; state: 'shimobe' | 'motivation' | 'omen' | 'seal'; element?: string }
+  | { kind: 'giveState'; state: 'shimobe' | 'motivation' | 'omen' | 'seal' | 'ouka'; element?: string }
   | { kind: 'moodAtk' } // 好調以上の味方1人につきスキル攻撃力+10%(最大30%)
   | { kind: 'enemyDef'; amount: number } // 敵の防御力を下げる
   | { kind: 'lowSpAtk'; amount: number } // 消費SP8以下のスキルの攻撃力
