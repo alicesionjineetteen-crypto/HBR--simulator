@@ -25,7 +25,7 @@ interface Props {
   /** 編成中のスタイル(「編成中だけ表示」用) */
   partyStyleIds: string[];
   exportText: () => string;
-  onImport: (text: string) => void;
+  onImport: (text: string) => string;
 }
 
 export default function StyleSettingsPage({ settings, onChange, partyStyleIds, exportText, onImport }: Props) {
@@ -55,8 +55,10 @@ export default function StyleSettingsPage({ settings, onChange, partyStyleIds, e
     const a = document.createElement('a');
     a.href = url;
     a.download = 'hbr-simulator-settings.json';
+    document.body.append(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000); // スマホは開始が遅いことがある
   };
 
   return (
@@ -79,7 +81,7 @@ export default function StyleSettingsPage({ settings, onChange, partyStyleIds, e
             <input type="file" accept="application/json,.json" onChange={async (e) => {
               const f = e.target.files?.[0];
               if (!f) return;
-              try { onImport(await f.text()); setMessage('設定を読み込みました'); } catch (err) { setMessage((err as Error).message); }
+              try { setMessage(onImport(await f.text())); } catch (err) { setMessage(err instanceof SyntaxError ? '読み込めないファイルです' : (err as Error).message); }
               e.target.value = '';
             }} />
           </label>

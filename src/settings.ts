@@ -130,6 +130,6 @@ export const exportAll = (settings: SettingsMap, enemy: CustomEnemy) =>
 
 export function importAll(text: string): { settings: SettingsMap; enemy: CustomEnemy | null } {
   const j = JSON.parse(text);
-  if (!j || typeof j !== 'object' || typeof j.styleSettings !== 'object') throw new Error('このファイルは設定のバックアップではありません');
+  if (!j || typeof j !== 'object' || typeof j.styleSettings !== 'object' || !j.styleSettings || Object.values(j.styleSettings).some((v) => !v || typeof v !== 'object')) throw new Error('このファイルは設定のバックアップではありません');
   return { settings: j.styleSettings as SettingsMap, enemy: j.customEnemy ? ({ ...DEFAULT_CUSTOM_ENEMY, ...j.customEnemy } as CustomEnemy) : null };
 }

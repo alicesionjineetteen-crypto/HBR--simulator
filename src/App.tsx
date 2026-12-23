@@ -16,10 +16,14 @@ export default function App() {
     setPartyStyleIds((prev) => (prev.length === ids.length && prev.every((x, i) => x === ids[i]) ? prev : ids));
   }, []);
 
-  const onImport = (text: string) => {
+  // ファイルに無いスタイルの設定は残し、同じスタイルはファイルの値にする
+  const onImport = (text: string): string => {
     const { settings: s, enemy } = importAll(text);
-    setSettings(s);
+    const same = Object.keys(s).filter((id) => id in settings).length;
+    if (same && !window.confirm(`${same}件のスタイルは設定済みです。ファイルの値で上書きしますか`)) return '読み込みを中止しました';
+    setSettings({ ...settings, ...s });
     if (enemy) saveCustomEnemy(enemy); // 仮想敵は次に読み込むときに反映される
+    return `${Object.keys(s).length}件のスタイル設定を読み込みました`;
   };
 
   return (
