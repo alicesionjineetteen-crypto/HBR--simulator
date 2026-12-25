@@ -7,6 +7,9 @@ import {
 import { resonanceEffects, resonanceList, spToOd, attackUsesBonus } from '../engine/resonance.ts';
 import { MOTIVATION } from '../engine/states.ts';
 import { scopeOf } from '../engine/targets.ts';
+import { isLocked } from '../engine/linking.ts';
+import BurstEstimate from './BurstEstimate.tsx';
+import Optimizer from './Optimizer.tsx';
 import PartySets from './PartySets.tsx';
 import type { PartySet } from './PartySets.tsx';
 import PartyBoard from './PartyBoard.tsx';
@@ -101,6 +104,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
   const [round, setRound] = useState<{ entries: RoundEntry[]; taken: TakenResult[] | null; notes: string[]; turnEnded: boolean; turn: number } | null>(null);
   const [error, setError] = useState('');
   const [showRecords, setShowRecords] = useState(false);
+  const [generalized, setGeneralized] = useState(false); // 別スタイルの専用も選べるようにする
   const [enemyMax, setEnemyMax] = useState({ dp: 55_000_000, hp: 1_000_000_000 });
   const [enemyMode, setEnemyMode] = useState<'ex' | 'custom'>('custom');
   const [customEnemy, setCustomEnemy] = useState<CustomEnemy>(() => loadCustomEnemy());
@@ -223,11 +227,11 @@ export default function Battle({ settings, onPartyChange }: Props) {
     const isBack = casterIdx >= FRONT_SIZE;
     return all
       .filter((s) => (q ? s.name.includes(q) || (s.user ?? '').includes(q) : true))
-      .filter((s) => (onlyUser && caster?.character ? s.user === caster.character || !!s.orb : true))
+      .filter((s) => (onlyUser && caster?.character ? s.user === caster.character || !!s.orb : true) && (generalized || !caster || !isLocked(s.name, caster)))
       .filter((s) => !isBack || s.allowBack) // 後衛は、追撃でしか発動しないスキルだけ
       .sort((a, b) => a.name.localeCompare(b.name, 'ja'))
       .slice(0, 300);
-  }, [query, onlyUser, caster?.character, casterIdx]);
+  }, [query, onlyUser, caster?.character, casterIdx, generalized]);
   const picked = catalog.skills.get(skillName);
   const odMax = maxOdLevel(state.od.gauge);
   const needsAlly = !!(picked && !picked.orb && catalog.grants.get(picked.name)?.some((g) => g.side !== 'enemy' && ['single', 'selfSingle'].includes(scopeOf(picked.name, g.icon) ?? ''))) || !!picked?.orb?.ally || !!picked?.allyPick || /ごきげんダンス/.test(picked?.name ?? '') || !!picked?.effects?.some((e) => e.kind === 'sp' && (e.target.t === 'single' || e.target.t === 'singleOther'));
@@ -294,6 +298,9 @@ export default function Battle({ settings, onPartyChange }: Props) {
         current={{ slots: state.members.map((m) => ({ name: m.name, character: m.character ?? null, styleId: m.styleId ?? null, resonance: m.resonance, orb: m.orb })), tactics: state.tactics }}
         onLoad={loadParty}
       />
+
+      <Optimizer state={state} catalog={catalog} />
+      <BurstEstimate state={state} catalog={catalog} />
 
       {showRecords && (
         <Records
@@ -369,6 +376,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
                 <input value={query} placeholder="スキル名・使用者名の一部" onChange={(e) => setQuery(e.target.value)} />
               </label>
               <label className="check"><input type="checkbox" checked={onlyUser} onChange={(e) => setOnlyUser(e.target.checked)} />使用者のスキルだけ</label>
+              <label className="check"><input type="checkbox" checked={generalized} onChange={(e) => setGeneralized(e.target.checked)} />他スタイルの専用も表示(ジェネライズ用)</label>
             </div>
             <select size={8} className="skill-list" value={skillName} aria-label="スキル一覧" onChange={(e) => setSkillName(e.target.value)}>
               {skills.map((s) => (
