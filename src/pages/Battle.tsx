@@ -9,6 +9,7 @@ import { MOTIVATION } from '../engine/states.ts';
 import { scopeOf } from '../engine/targets.ts';
 import { isLocked } from '../engine/linking.ts';
 import BurstEstimate from './BurstEstimate.tsx';
+import CharacterSelect from './CharacterSelect.tsx';
 import Optimizer from './Optimizer.tsx';
 import PartySets from './PartySets.tsx';
 import type { PartySet } from './PartySets.tsx';
@@ -590,12 +591,7 @@ export default function Battle({ settings, onPartyChange }: Props) {
                     {state.members.length > 1 && <button className="ghost" aria-label={`${m.name}を外す`} onClick={() => removeMember(m.id)}>外す</button>}
                   </div>
                   <div className="pick">
-                    <label>キャラ
-                      <select value={m.character ?? ''} onChange={(e) => changeCharacter(m, e.target.value)}>
-                        <option value="">(未選択)</option>
-                        {characters.map((c) => <option key={c} value={c}>{c}</option>)}
-                      </select>
-                    </label>
+                    <CharacterSelect characters={characters} value={m.character ?? ''} empty="(未選択)" onChange={(c) => changeCharacter(m, c)} />
                     <label>スタイル
                       <select value={m.styleId ?? ''} disabled={!m.character} onChange={(e) => changeStyle(m, e.target.value)}>
                         {!m.character && <option value="">先にキャラを選択</option>}

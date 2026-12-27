@@ -1,3 +1,5 @@
+import CharacterSelect from './CharacterSelect.tsx';
+import { maxBreak } from '../settings.ts';
 import { useState } from 'react';
 import { characters, masterEntries, styleEntries, styleList, stylesOf } from '../data/index.ts';
 import { DEFAULT_SETTING, settingFor } from '../settings.ts';
@@ -70,11 +72,7 @@ export default function StyleSettingsPage({ settings, onChange, partyStyleIds, e
           値を入れていないスタイルは初期値(能力値{DEFAULT_SETTING.stats.power}、HP/DP {DEFAULT_SETTING.hp.toLocaleString('ja-JP')})です。
         </p>
         <div className="row">
-          <label>キャラ
-            <select value={character} disabled={onlyParty} onChange={(e) => setCharacter(e.target.value)}>
-              {characters.map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </label>
+          <CharacterSelect characters={characters} value={character} disabled={onlyParty} onChange={(c) => { if (c) setCharacter(c); }} />
           <label className="check"><input type="checkbox" checked={onlyParty} onChange={(e) => setOnlyParty(e.target.checked)} />編成中のスタイルだけ表示</label>
           <button onClick={download}>設定を書き出す</button>
           <label className="file">設定を読み込む
@@ -114,8 +112,8 @@ export default function StyleSettingsPage({ settings, onChange, partyStyleIds, e
               <label title="スキルの破壊率に (1+値) で掛かる(%)">破壊率バフ%<Num value={s.destructionBonus} width={72} onChange={(v) => patch(r.id, (x) => ({ ...x, destructionBonus: v }))} /></label>
               <label title="アビリティによるターン開始時のSP回復の上乗せ">SP回復+<Num value={s.spRegenBonus} width={64} onChange={(v) => patch(r.id, (x) => ({ ...x, spRegenBonus: v }))} /></label>
               <label title="この凸数までのアビリティが有効になる(資料のアビリティ表に基づく)">開放した凸数
-                <select value={s.limitBreak} onChange={(ev) => patch(r.id, (x) => ({ ...x, limitBreak: Number(ev.target.value) }))}>
-                  {[0, 1, 2, 3, 4, 5, 10].map((n) => <option key={n} value={n}>{n === 0 ? '無凸(初期のみ)' : n === 10 ? '10凸(すべて)' : `${n}凸`}</option>)}
+                <select value={Math.min(s.limitBreak, maxBreak(r.rarity))} onChange={(ev) => patch(r.id, (x) => ({ ...x, limitBreak: Number(ev.target.value) }))}>
+                  {Array.from({ length: maxBreak(r.rarity) + 1 }, (_, n) => <option key={n} value={n}>{n === 0 ? '無凸(初期のみ)' : n === maxBreak(r.rarity) ? `${n}凸(すべて)` : `${n}凸`}</option>)}
                 </select>
               </label>
               <label title="自分のスキルのOD増加が(1+この値%)倍になる。キャラ固有の分は自動で加わる">OD増加(自己)%<Num value={s.odSelfPct} width={64} onChange={(v) => patch(r.id, (x) => ({ ...x, odSelfPct: v }))} /></label>
@@ -127,7 +125,7 @@ export default function StyleSettingsPage({ settings, onChange, partyStyleIds, e
             />
             <details className="abilities">
               <summary>スキル・アビリティ({styleEntries(r.id).length + masterEntries(r.character).length}件)</summary>
-              <AbilityList entries={[...styleEntries(r.id), ...masterEntries(r.character)]} limitBreak={s.limitBreak} />
+              <AbilityList entries={[...styleEntries(r.id), ...masterEntries(r.character)]} limitBreak={Math.min(s.limitBreak, maxBreak(r.rarity))} />
             </details>
             {(r.ability || r.ability3) && (
               <p className="note ability">

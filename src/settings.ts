@@ -64,6 +64,9 @@ export const DEFAULT_SETTING: StyleSetting = {
   equipment: DEFAULT_EQUIPMENT,
 };
 
+/** 限界突破の上限。SS・SSレゾナンスは4、それ以外は10 */
+export const maxBreak = (rarity: string) => (rarity.startsWith('SS') ? 4 : 10);
+
 export type SettingsMap = Record<string, StyleSetting>;
 
 const KEY = 'hbr-style-settings-v1';
@@ -86,10 +89,12 @@ export const saveSettings = (m: SettingsMap) => write(KEY, m);
 
 export function settingFor(map: SettingsMap, styleId: string | null): StyleSetting {
   const s = styleId ? map[styleId] : undefined;
-  if (!s) return DEFAULT_SETTING;
+  const top = maxBreak(styleId ?? '');
+  if (!s) return { ...DEFAULT_SETTING, limitBreak: top };
   const eq = { ...DEFAULT_EQUIPMENT, ...(s.equipment ?? {}) };
   return {
     ...DEFAULT_SETTING, ...s,
+    limitBreak: Math.min(s.limitBreak ?? top, top),
     stats: { ...DEFAULT_SETTING.stats, ...s.stats },
     equipment: { ...eq, statBonus: { ...DEFAULT_EQUIPMENT.statBonus, ...(s.equipment?.statBonus ?? {}) } },
   };
